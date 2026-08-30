@@ -1,0 +1,487 @@
+---
+title: "Untitled"
+author: '25055881'
+date: "2026-07-22"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r binary-exposure}
+# The data-generating process was developed based on the work of Dr. Jieru Shi.
+# Define the data ganerating process
+tb_dat_b <- function(size = 5000, seed){
+  
+  # Set seed for reproducibility
+  set.seed(seed)
+  
+  # ---------------------------------------------------------
+  # 1. Define sample size
+  # ---------------------------------------------------------
+  n <- size 
+  
+  # ---------------------------------------------------------
+  # 2. Generate Base Confounders
+  # ---------------------------------------------------------
+  # State: 1 = High burden state, 0 = Low burden state
+  state <- rbinom(n, 1, prob = 0.5) 
+  
+  # Age & Sex
+  # Age: 1 = Female
+  age <- round(rnorm(n, mean = 40, sd = 15))
+  age <- ifelse(age < 18, 18, age) 
+  sex <- rbinom(n, 1, prob = 0.4)  
+  # Transformation
+  age_c <- (age - 40) / 10
+  age_c2 <- age_c^2
+  
+  # Race & Ethnicity: Influenced by State
+  # Ethnicity: 1 = Minority/Marginalized
+  logit_race <- -0.5 + 0.5 * state
+  race_ethnicity <- rbinom(n, 1, plogis(logit_race))
+  
+  # Education: Influenced by State, Race & Ethnicity
+  education <- round(rnorm(n, mean = 10 - 1.5 * state - 2 * race_ethnicity, sd = 2))
+  education <- ifelse(education < 0, 0, education)
+  # Transformation
+  education_c <- (education - 10) / 2
+  
+  # Local Area: Influenced by State, Race, Education
+  # 1 = High vulnerability area
+  logit_local <- -1 + 0.5 * state + 0.4 * race_ethnicity - 0.15 * education
+  local_area <- rbinom(n, 1, plogis(logit_local)) 
+  
+  # Socioeconomic Vulnerability: Influenced by State, Race, Education
+  se_vulnerability <- rnorm(n, mean = 0 + 0.5 * state + 0.6 * race_ethnicity - 0.3 * education, sd = 1)
+  # Transformation
+  sev_c <- (se_vulnerability + 2) / 1.5
+  sev_excess <- pmax(sev_c - 0.5, 0)
+  sev_excess2 <- sev_excess^2
+  
+  # Comorbidities: Influenced by Age & Sex
+  logit_comorb <- -2.5 + 0.03 * (age - 40) + 0.3 * sex
+  comorbidities <- rbinom(n, 1, plogis(logit_comorb))
+  
+  # Income: Influenced by Age & Sex, Education, SE Vuln, Comorbidities
+  meanlog_inc <-  6.5 + 0.05 * education - 0.01 * (age - 40) + 0.1 * sex - 0.2 * se_vulnerability - 0.3 * comorbidities
+  income <- rlnorm(n, meanlog = meanlog_inc, sdlog = 0.6)
+  # Transformation: log-income term (threshold = 1000)
+  log_income_c <- log(income) - log(1000)
+  poverty_gap <- pmax(-log_income_c, 0)
+  poverty_sat <- 1 - exp(-1.5 * poverty_gap)
+  wealth_gap <- pmax(log_income_c, 0)
+  wealth_gap2 <- wealth_gap^2
+  
+  # ---------------------------------------------------------
+  # 3. Generate Prognostic Variables
+  # ---------------------------------------------------------
+  # TB Form & Severity: Influenced by SE Vulnerability
+  logit_severity <- -2 + 0.8 * se_vulnerability
+  tb_severity <- rbinom(n, 1, plogis(logit_severity))
+  
+  # Drug Regimen: 1 = Standard efficacious regimen 
+  drug_regimen <- rbinom(n, 1, prob = 0.90)
+  
+  # ---------------------------------------------------------
+  # 4. Generate Binary Exposure: Bolsa Familia
+  # ---------------------------------------------------------
+  # Interactions
+  local_poverty_sat <- local_area * poverty_sat
+  sev_poverty_sat <- sev_c * poverty_sat
+  age_comorbidity <- age_c * comorbidities
+  
+  # Influenced by State, Age & Sex, Local Area, SE_V, Income, Comorbidities
+  logit_p_bfp <- 0.40 +
+  
+    # Linear main effects
+    0.20 * state +
+    0.18 * age_c +
+    0.10 * sex +
+    0.25 * local_area +
+    0.55 * sev_c +
+    -0.45 * log_income_c +
+    0.25 * comorbidities +
+    
+    # Nonlinear terms
+    -0.16 * age_c2 +
+    -0.45 * sev_excess2 +
+    0.85 * poverty_sat +
+    -0.20 * wealth_gap2 +
+    
+    # Interactions
+    0.75 * local_poverty_sat +
+    0.45 * sev_poverty_sat +
+    0.35 * age_comorbidity
+  
+  p_bfp <- plogis(logit_p_bfp)
+  receive_bfp <- rbinom(n, 1, p_bfp)
+  
+  # ---------------------------------------------------------
+  # 5. Generate Binary Outcome: TB Treatment Success
+  # ---------------------------------------------------------
+  # Treatment-effect modification terms
+  bfp_poverty_sat <- receive_bfp * poverty_sat
+  bfp_local_area <- receive_bfp * local_area
+  bfp_tb_severity <- receive_bfp * tb_severity
+  
+  logit_p_success <- 0.75 +
+  
+    # Direct treatment effect
+    0.53 * receive_bfp +
+    
+    # Baseline characteristics
+    -0.15 * state +
+    -0.12 * age_c +
+    -0.08 * age_c2 +
+    0.10 * sex +
+    -0.30 * local_area +
+    0.20 * education_c +
+    -0.35 * comorbidities +
+    
+    # Income effect
+    0.10 * log_income_c +
+    0.40 * poverty_sat +
+    -0.18 * wealth_gap2 +
+    
+    # Socioeconomic vulnerability
+    0.30 * sev_c +
+    -0.35 * sev_excess2 +
+    
+    # Clinical characteristics
+    -0.95 * tb_severity +
+    1.00 * drug_regimen +
+    
+    # Baseline interaction
+    0.25 * local_poverty_sat +
+    
+    # Treatment-effect modification
+    0.25 * bfp_poverty_sat +
+    0.15 * bfp_local_area +
+    -0.15 * bfp_tb_severity
+
+  p_success <- plogis(logit_p_success)
+  treatment_success <- rbinom(n, 1, p_success)
+  
+  # ---------------------------------------------------------
+  # 6. Compile into Data Frame
+  # ---------------------------------------------------------
+  tb_dataset <- data.frame(
+    
+    # Original baseline variables
+    state,
+    age,
+    sex,
+    race_ethnicity,
+    education,
+    local_area,
+    se_vulnerability,
+    comorbidities,
+    income,
+    tb_severity,
+    drug_regimen,
+    
+    # Transformed baseline variables
+    age_c,
+    age_c2,
+    education_c,
+    sev_c,
+    log_income_c,
+    poverty_gap,
+    wealth_gap,
+    
+    # Nonlinear terms
+    poverty_sat,
+    wealth_gap2,
+    sev_excess,
+    sev_excess2,
+    
+    # Baseline interactions
+    local_poverty_sat,
+    sev_poverty_sat,
+    age_comorbidity,
+    
+    # Binary exposure
+    receive_bfp,
+    
+    # Treatment interactions
+    bfp_poverty_sat,
+    bfp_local_area,
+    bfp_tb_severity,
+    
+    # Outcome
+    treatment_success
+  )
+  
+  return(tb_dataset)
+}
+
+# Create datasets
+tb_data <- tb_dat_b(size = 5000, seed = 2026)
+```
+
+```{r continuous-exposure}
+# Define the data ganerating process
+tb_dat_c <- function(size = 5000, seed){
+  
+  # Set seed for reproducibility
+  set.seed(seed)
+  
+  # ---------------------------------------------------------
+  # 1. Define sample size
+  # ---------------------------------------------------------
+  n <- size 
+  
+  # ---------------------------------------------------------
+  # 2. Generate Base Confounders
+  # ---------------------------------------------------------
+  # State: 1 = High burden state, 0 = Low burden state
+  state <- rbinom(n, 1, prob = 0.5) 
+  
+  # Age & Sex
+  # Sex: 1 = Female
+  age <- round(rnorm(n, mean = 40, sd = 15))
+  age <- ifelse(age < 18, 18, age) 
+  sex <- rbinom(n, 1, prob = 0.4)
+  # Transformation
+  age_c <- (age - 40) / 10
+  age_c2 <- age_c^2
+  
+  # Race & Ethnicity: Influenced by State
+  # Ethnicity: 1 = Minority/Marginalized
+  logit_race <- -0.5 + 0.5 * state
+  race_ethnicity <- rbinom(n, 1, plogis(logit_race))
+  
+  # Education: Influenced by State, Race & Ethnicity
+  education <- round(rnorm(n, mean = 10 - 1.5 * state - 2 * race_ethnicity, sd = 2))
+  education <- ifelse(education < 0, 0, education)
+  # Transformation
+  education_c <- (education - 10) / 2
+  
+  # Local Area: Influenced by State, Race, Education
+  # 1 = High vulnerability area
+  logit_local <- -1 + 0.5 * state + 0.4 * race_ethnicity - 0.15 * education
+  local_area <- rbinom(n, 1, plogis(logit_local)) 
+  
+  # Socioeconomic Vulnerability: Influenced by State, Race, Education
+  se_vulnerability <- rnorm(n, mean = 0 + 0.5 * state + 0.6 * race_ethnicity - 0.3 * education, sd = 1)
+  # Transformation
+  sev_c <- (se_vulnerability + 2) / 1.5
+  sev_c2 <- sev_c^2
+  sev_excess <- pmax(sev_c - 0.5, 0)
+  sev_excess2 <- sev_excess^2
+  
+  # Comorbidities: Influenced by Age & Sex
+  logit_comorb <- -2.5 + 0.03 * (age - 40) + 0.3 * sex
+  comorbidities <- rbinom(n, 1, plogis(logit_comorb))
+  
+  # Income: Influenced by Age & Sex, Education, SE Vuln, Comorbidities
+  meanlog_inc <- 6.5 + 0.05 * education - 0.01 * (age - 40) + 0.1 * sex - 0.2 * se_vulnerability - 0.3 * comorbidities
+  income <- rlnorm(n, meanlog = meanlog_inc, sdlog = 0.6)
+  # Transformation: log-income term (threshold = 1000)
+  log_income_c <- log(income) - log(1000)
+  poverty_gap <- pmax(-log_income_c, 0)
+  poverty_sat <- 1 - exp(-1.5 * poverty_gap)
+  wealth_gap <- pmax(log_income_c, 0)
+  wealth_gap2 <- wealth_gap^2
+  
+  # ---------------------------------------------------------
+  # 3. Generate Prognostic Variables
+  # ---------------------------------------------------------
+  # TB Form & Severity: Influenced by SE Vulnerability
+  logit_severity <- -2 + 0.8 * se_vulnerability
+  tb_severity <- rbinom(n, 1, plogis(logit_severity))
+  
+  # Drug Regimen: 1 = Standard efficacious regimen 
+  drug_regimen <- rbinom(n, 1, prob = 0.90)
+  
+  # ---------------------------------------------------------
+  # 4. Generate Continuous Exposure: Bolsa Familia
+  # ---------------------------------------------------------
+  # Interactions
+  local_poverty_sat <- local_area * poverty_sat
+  sev_poverty_sat <- sev_c * poverty_sat
+  age_comorbidity <- age_c * comorbidities
+  
+  # Generate BFP receipt
+  # Influenced by State, Age & Sex, Local Area, SE_V, Income, Comorbidities
+  logit_p_bfp <- 0.40 +
+    
+    # Linear main effects
+    0.20 * state +
+    0.18 * age_c +
+    0.10 * sex +
+    0.25 * local_area +
+    0.55 * sev_c +
+    -0.45 * log_income_c +
+    0.25 * comorbidities +
+    
+    # Nonlinear terms
+    -0.16 * age_c2 +
+    -0.45 * sev_excess2 +
+    0.85 * poverty_sat +
+    -0.20 * wealth_gap2 +
+    
+    # Interactions
+    0.75 * local_poverty_sat +
+    0.45 * sev_poverty_sat +
+    0.35 * age_comorbidity
+  
+  p_bfp <- plogis(logit_p_bfp)
+  receive_bfp <- rbinom(n, 1, p_bfp)
+  
+  # Generate BFP amount
+  local_sev <- local_area * sev_c
+  
+  mu_bfp <- 700 +
+    
+    # Linear main effects
+    20 * local_area +
+    25 * sev_c +
+    35 * poverty_sat +
+    -20 * wealth_gap +
+    
+    # Nonlinear term
+    -10 * sev_c2 +
+    
+    # Interaction
+    15 * local_sev
+  
+  recipient_index <- receive_bfp == 1
+  
+  bfp_amount <- rep(0, n)
+  bfp_amount[recipient_index] <- rnorm(
+    sum(recipient_index),
+    mean = mu_bfp[recipient_index],
+    sd = 75
+  )
+  bfp_amount <- pmax(bfp_amount, 0)
+  
+  # Transformation
+  bfp_c <- bfp_amount / 100
+  bfp_excess <- pmax(bfp_c - 6, 0)
+  
+  # ---------------------------------------------------------
+  # 5. Generate Binary Outcome: TB Treatment Success
+  # ---------------------------------------------------------
+  logit_p_success <- 0.93 +
+    
+    # Direct continuous amount effect
+    0.04 * bfp_c +
+    0.30 * bfp_excess + 
+    
+    # Baseline characteristics
+    -0.15 * state +
+    -0.12 * age_c +
+    -0.08 * age_c2 +
+    0.10 * sex +
+    -0.30 * local_area +
+    0.20 * education_c +
+    -0.35 * comorbidities +
+    
+    # Income effect
+    0.10 * log_income_c +
+    0.40 * poverty_sat +
+    -0.18 * wealth_gap2 +
+    
+    # Socioeconomic vulnerability
+    0.30 * sev_c +
+    -0.35 * sev_excess2 +
+    
+    # Clinical characteristics
+    -0.95 * tb_severity +
+    1.00 * drug_regimen +
+    
+    # Baseline interaction
+    0.25 * local_poverty_sat 
+  
+  p_success <- plogis(logit_p_success)
+  treatment_success <- rbinom(n, 1, p_success)
+  
+  # ---------------------------------------------------------
+  # 6. Compile into Data Frame
+  # ---------------------------------------------------------
+  tb_dataset <- data.frame(
+    
+    # Original baseline variables
+    state,
+    age,
+    sex,
+    race_ethnicity,
+    education,
+    local_area,
+    se_vulnerability,
+    comorbidities,
+    income,
+    tb_severity,
+    drug_regimen,
+    
+    # Transformed baseline variables
+    age_c,
+    age_c2,
+    education_c,
+    sev_c,
+    sev_c2,
+    log_income_c,
+    poverty_gap,
+    wealth_gap,
+    
+    # Nonlinear terms
+    poverty_sat,
+    wealth_gap2,
+    sev_excess,
+    sev_excess2,
+    
+    # Baseline interactions
+    local_poverty_sat,
+    sev_poverty_sat,
+    age_comorbidity,
+    local_sev,
+    
+    # BFP receipt
+    receive_bfp,
+    
+    # Continuous exposure
+    mu_bfp,
+    bfp_amount,
+    bfp_c,
+    bfp_excess,
+    
+    # Outcome
+    treatment_success
+  )
+  
+  return(tb_dataset)
+}
+
+# Create datasets
+tb_data <- tb_dat_c(size = 5000, seed = 2026)
+
+```
+
+```{r test}
+# ---------------------------------------------------------
+# Data subsets for outcome comparison
+# ---------------------------------------------------------
+tb_dataset_full <- tb_dat_b(size = 5000, seed = 2026)   # change to continuous exposure DGP: tb_dat_c
+recipients <- tb_dataset_full %>% filter(receive_bfp == 1)
+non_recipients <- tb_dataset_full %>% filter(receive_bfp == 0)
+
+# ---------------------------------------------------------
+# TEST: OUTCOME MATCHING (CARTER ET AL. 2019 TARGETS)
+# ---------------------------------------------------------
+success_rate_exposed <- mean(recipients$treatment_success) * 100
+success_rate_unexposed <- mean(non_recipients$treatment_success) * 100
+abs_diff <- success_rate_exposed - success_rate_unexposed
+
+cat("Treatment Success (BFP Exposed)   (Target: ~82.1%): ", round(success_rate_exposed, 1), "%\n")
+cat("Treatment Success (BFP Unexposed) (Target: ~71.5%): ", round(success_rate_unexposed, 1), "%\n")
+cat("Absolute Difference in Success    (Target: ~10.6%): ", round(abs_diff, 1), "%\n\n")
+
+if (abs(success_rate_unexposed - 71.5) < 3 && abs(abs_diff - 10.6) < 3) {
+  cat("OUTCOME MATCH: [PASS] - Simulated crude rates closely mirror target margins.\n")
+} else {
+  cat("OUTCOME MATCH: [FAIL/ADJUST] - Tweak `logit_p_success` intercept for baseline, and HSB/Expenditure coefs for gap.\n")
+}
+```

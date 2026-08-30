@@ -1,0 +1,435 @@
+---
+title: "TrueValue"
+author: '25055881'
+date: "2026-07-01"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r binary-mc}
+# Monte Carlo truth for binary BFP exposure
+binary_mc <- function(N_mc = 1e7, seed = 2026){
+  
+  # Set seed for reproducibility
+  set.seed(seed)
+  
+  # ---------------------------------------------------------
+  # 1. Define Monte Carlo population
+  # ---------------------------------------------------------
+  n <- as.integer(N_mc)
+  
+  # ---------------------------------------------------------
+  # 2. Generate Base Confounders
+  # ---------------------------------------------------------
+  # State: 1 = High burden state, 0 = Low burden state
+  state <- rbinom(n, 1, prob = 0.5)
+  
+  # Age & Sex
+  # Sex: 1 = Female
+  age <- round(rnorm(n, mean = 40, sd = 15))
+  age <- ifelse(age < 18, 18, age)
+  sex <- rbinom(n, 1, prob = 0.4)
+  # Transformation
+  age_c <- (age - 40) / 10
+  age_c2 <- age_c^2
+  
+  # Race & Ethnicity: Influenced by State
+  # Ethnicity: 1 = Minority/Marginalized
+  logit_race <- -0.5 + 0.5 * state
+  race_ethnicity <- rbinom(n, 1, plogis(logit_race))
+  
+  # Education: Influenced by State, Race & Ethnicity
+  education <- round(rnorm(n, mean = 10 - 1.5 * state - 2 * race_ethnicity, sd = 2))
+  education <- ifelse(education < 0, 0, education)
+  # Transformation
+  education_c <- (education - 10) / 2
+  
+  # Local Area: Influenced by State, Race, Education
+  # 1 = High vulnerability area
+  logit_local <- -1 + 0.5 * state + 0.4 * race_ethnicity - 0.15 * education
+  local_area <- rbinom(n, 1, plogis(logit_local))
+  
+  # Socioeconomic Vulnerability: Influenced by State, Race, Education
+  se_vulnerability <- rnorm(n, mean = 0 + 0.5 * state + 0.6 * race_ethnicity - 0.3 * education, sd = 1)
+  # Transformation
+  sev_c <- (se_vulnerability + 2) / 1.5
+  sev_excess <- pmax(sev_c - 0.5, 0)
+  sev_excess2 <- sev_excess^2
+  
+  # Comorbidities: Influenced by Age & Sex
+  logit_comorb <- -2.5 + 0.03 * (age - 40) + 0.3 * sex
+  comorbidities <- rbinom(n, 1, plogis(logit_comorb))
+  
+  # Income: Influenced by Age & Sex, Education, SE Vuln, Comorbidities
+  meanlog_inc <- 6.5 + 0.05 * education - 0.01 * (age - 40) + 0.1 * sex - 0.2 * se_vulnerability - 0.3 * comorbidities
+  income <- rlnorm(n, meanlog = meanlog_inc, sdlog = 0.6)
+  # Transformation: log-income term (threshold = 1000)
+  log_income_c <- log(income) - log(1000)
+  poverty_gap <- pmax(-log_income_c, 0)
+  poverty_sat <- 1 - exp(-1.5 * poverty_gap)
+  wealth_gap <- pmax(log_income_c, 0)
+  wealth_gap2 <- wealth_gap^2
+  
+  # ---------------------------------------------------------
+  # 3. Generate Prognostic Variables
+  # ---------------------------------------------------------
+  # TB Form & Severity: Influenced by SE Vulnerability
+  logit_severity <- -2 + 0.8 * se_vulnerability
+  tb_severity <- rbinom(n, 1, plogis(logit_severity))
+  
+  # Drug Regimen: 1 = Standard efficacious regimen
+  drug_regimen <- rbinom(n, 1, prob = 0.90)
+  
+  # ---------------------------------------------------------
+  # 4. Generate Binary Exposure: Bolsa Familia
+  # ---------------------------------------------------------
+  # Interactions
+  local_poverty_sat <- local_area * poverty_sat
+  sev_poverty_sat <- sev_c * poverty_sat
+  age_comorbidity <- age_c * comorbidities
+  
+  logit_p_bfp <- 0.40 +
+    
+    # Linear main effects
+    0.20 * state +
+    0.18 * age_c +
+    0.10 * sex +
+    0.25 * local_area +
+    0.55 * sev_c +
+    -0.45 * log_income_c +
+    0.25 * comorbidities +
+    
+    # Nonlinear terms
+    -0.16 * age_c2 +
+    -0.45 * sev_excess2 +
+    0.85 * poverty_sat +
+    -0.20 * wealth_gap2 +
+    
+    # Interactions
+    0.75 * local_poverty_sat +
+    0.45 * sev_poverty_sat +
+    0.35 * age_comorbidity
+  
+  p_bfp <- plogis(logit_p_bfp)
+  receive_bfp <- rbinom(n, 1, p_bfp)
+  
+  # ---------------------------------------------------------
+  # 5. Define Potential Outcome Probabilities
+  # ---------------------------------------------------------
+  eta_base <- 0.75 +
+    
+    # Baseline characteristics
+    -0.15 * state +
+    -0.12 * age_c +
+    -0.08 * age_c2 +
+    0.10 * sex +
+    -0.30 * local_area +
+    0.20 * education_c +
+    -0.35 * comorbidities +
+    
+    # Income effect
+    0.10 * log_income_c +
+    0.40 * poverty_sat +
+    -0.18 * wealth_gap2 +
+    
+    # Socioeconomic vulnerability
+    0.30 * sev_c +
+    -0.35 * sev_excess2 +
+    
+    # Clinical characteristics
+    -0.95 * tb_severity +
+    1.00 * drug_regimen +
+    
+    # Baseline interaction
+    0.25 * local_poverty_sat
+  
+  # No BFP receipt
+  p_y0 <- plogis(eta_base)
+  
+  # BFP receipt
+  logit_y1 <- eta_base +
+    
+    # Direct treatment effect
+    0.53 +
+    
+    # Treatment-effect modification
+    0.25 * poverty_sat +
+    0.15 * local_area +
+    -0.15 * tb_severity
+  
+  p_y1 <- plogis(logit_y1)
+  
+  # ---------------------------------------------------------
+  # 6. Calculate Monte Carlo Truth
+  # ---------------------------------------------------------
+  individual_effect <- p_y1 - p_y0
+  
+  # ATE
+  ate_ey1 <- mean(p_y1)
+  ate_ey0 <- mean(p_y0)
+  ate_truth <- mean(individual_effect)
+  ate_mc_se <- sd(individual_effect) / sqrt(n)
+  
+  # ATT
+  treated_index <- receive_bfp == 1
+  n_treated <- sum(treated_index)
+  
+  att_ey1 <- mean(p_y1[treated_index])
+  att_ey0 <- mean(p_y0[treated_index])
+  att_truth <- mean(individual_effect[treated_index])
+  att_mc_se <- sd(individual_effect[treated_index]) / sqrt(n_treated)
+  
+  # ---------------------------------------------------------
+  # 7. Compile Results
+  # ---------------------------------------------------------
+  results <- data.frame(
+    estimand = c("ATE", "ATT"),
+    EY1 = c(ate_ey1, att_ey1),
+    EY0 = c(ate_ey0, att_ey0),
+    truth = c(ate_truth, att_truth),
+    mc_se = c(ate_mc_se, att_mc_se),
+    population_size = c(n, n_treated)
+  )
+  
+  return(results)
+}
+
+# Calculate Monte Carlo truth
+binary_mc(N_mc = 1e7, seed = 2026)
+```
+
+```{r continuous-mc}
+# Monte Carlo truth for continuous BFP shift effects
+continuous_mc <- function(N_mc = 1e6, shift_amount = 50, seed = 2026){
+  
+  # Set seed for reproducibility
+  set.seed(seed)
+  
+  # ---------------------------------------------------------
+  # 1. Define Monte Carlo population
+  # ---------------------------------------------------------
+  n <- as.integer(N_mc)
+  
+  # ---------------------------------------------------------
+  # 2. Generate Base Confounders
+  # ---------------------------------------------------------
+  # State: 1 = High burden state, 0 = Low burden state
+  state <- rbinom(n, 1, prob = 0.5)
+  
+  # Age & Sex
+  # Sex: 1 = Female
+  age <- round(rnorm(n, mean = 40, sd = 15))
+  age <- ifelse(age < 18, 18, age)
+  sex <- rbinom(n, 1, prob = 0.4)
+  # Transformation
+  age_c <- (age - 40) / 10
+  age_c2 <- age_c^2
+  
+  # Race & Ethnicity: Influenced by State
+  # Ethnicity: 1 = Minority/Marginalized
+  logit_race <- -0.5 + 0.5 * state
+  race_ethnicity <- rbinom(n, 1, plogis(logit_race))
+  
+  # Education: Influenced by State, Race & Ethnicity
+  education <- round(rnorm(n, mean = 10 - 1.5 * state - 2 * race_ethnicity, sd = 2))
+  education <- ifelse(education < 0, 0, education)
+  # Transformation
+  education_c <- (education - 10) / 2
+  
+  # Local Area: Influenced by State, Race, Education
+  # 1 = High vulnerability area
+  logit_local <- -1 + 0.5 * state + 0.4 * race_ethnicity - 0.15 * education
+  local_area <- rbinom(n, 1, plogis(logit_local))
+  
+  # Socioeconomic Vulnerability: Influenced by State, Race, Education
+  se_vulnerability <- rnorm(n, mean = 0 + 0.5 * state + 0.6 * race_ethnicity - 0.3 * education, sd = 1)
+  # Transformation
+  sev_c <- (se_vulnerability + 2) / 1.5
+  sev_c2 <- sev_c^2
+  sev_excess <- pmax(sev_c - 0.5, 0)
+  sev_excess2 <- sev_excess^2
+  
+  # Comorbidities: Influenced by Age & Sex
+  logit_comorb <- -2.5 + 0.03 * (age - 40) + 0.3 * sex
+  comorbidities <- rbinom(n, 1, plogis(logit_comorb))
+  
+  # Income: Influenced by Age & Sex, Education, SE Vuln, Comorbidities
+  meanlog_inc <- 6.5 + 0.05 * education - 0.01 * (age - 40) + 0.1 * sex - 0.2 * se_vulnerability - 0.3 * comorbidities
+  income <- rlnorm(n, meanlog = meanlog_inc, sdlog = 0.6)
+  # Transformation: log-income term (threshold = 1000)
+  log_income_c <- log(income) - log(1000)
+  poverty_gap <- pmax(-log_income_c, 0)
+  poverty_sat <- 1 - exp(-1.5 * poverty_gap)
+  wealth_gap <- pmax(log_income_c, 0)
+  wealth_gap2 <- wealth_gap^2
+  
+  # ---------------------------------------------------------
+  # 3. Generate Prognostic Variables
+  # ---------------------------------------------------------
+  # TB Form & Severity: Influenced by SE Vulnerability
+  logit_severity <- -2 + 0.8 * se_vulnerability
+  tb_severity <- rbinom(n, 1, plogis(logit_severity))
+  
+  # Drug Regimen: 1 = Standard efficacious regimen
+  drug_regimen <- rbinom(n, 1, prob = 0.90)
+  
+  # ---------------------------------------------------------
+  # 4. Generate BFP Receipt
+  # ---------------------------------------------------------
+  # Interactions
+  local_poverty_sat <- local_area * poverty_sat
+  sev_poverty_sat <- sev_c * poverty_sat
+  age_comorbidity <- age_c * comorbidities
+  
+  logit_p_bfp <- 0.40 +
+    
+    # Linear main effects
+    0.20 * state +
+    0.18 * age_c +
+    0.10 * sex +
+    0.25 * local_area +
+    0.55 * sev_c +
+    -0.45 * log_income_c +
+    0.25 * comorbidities +
+    
+    # Nonlinear terms
+    -0.16 * age_c2 +
+    -0.45 * sev_excess2 +
+    0.85 * poverty_sat +
+    -0.20 * wealth_gap2 +
+    
+    # Interactions
+    0.75 * local_poverty_sat +
+    0.45 * sev_poverty_sat +
+    0.35 * age_comorbidity
+  
+  p_bfp <- plogis(logit_p_bfp)
+  receive_bfp <- rbinom(n, 1, p_bfp)
+  
+  # ---------------------------------------------------------
+  # 5. Generate Continuous BFP Amount
+  # ---------------------------------------------------------
+  recipient_index <- receive_bfp == 1
+  n_recipient <- sum(recipient_index)
+  
+  # Recipient-specific variables
+  local_area_r <- local_area[recipient_index]
+  sev_c_r <- sev_c[recipient_index]
+  sev_c2_r <- sev_c2[recipient_index]
+  poverty_sat_r <- poverty_sat[recipient_index]
+  wealth_gap_r <- wealth_gap[recipient_index]
+  local_sev_r <- local_area_r * sev_c_r
+  
+  mu_bfp_r <- 700 +
+    
+    # Linear main effects
+    20 * local_area_r +
+    25 * sev_c_r +
+    35 * poverty_sat_r +
+    -20 * wealth_gap_r +
+    
+    # Nonlinear term
+    -10 * sev_c2_r +
+    
+    # Interaction
+    15 * local_sev_r
+  
+  bfp_amount_r <- rnorm(n_recipient, mean = mu_bfp_r, sd = 75)
+  bfp_amount_r <- pmax(bfp_amount_r, 0)
+  
+  # Transformation
+  bfp_c <- bfp_amount_r / 100
+  bfp_excess <- pmax(bfp_c - 6, 0)
+  
+  # ---------------------------------------------------------
+  # 6. Define Natural and Shifted Outcome Probabilities
+  # ---------------------------------------------------------
+  eta_base_r <- 0.93 +
+    
+    # Baseline characteristics
+    -0.15 * state[recipient_index] +
+    -0.12 * age_c[recipient_index] +
+    -0.08 * age_c2[recipient_index] +
+    0.10 * sex[recipient_index] +
+    -0.30 * local_area[recipient_index] +
+    0.20 * education_c[recipient_index] +
+    -0.35 * comorbidities[recipient_index] +
+    
+    # Income effect
+    0.10 * log_income_c[recipient_index] +
+    0.40 * poverty_sat[recipient_index] +
+    -0.18 * wealth_gap2[recipient_index] +
+    
+    # Socioeconomic vulnerability
+    0.30 * sev_c[recipient_index] +
+    -0.35 * sev_excess2[recipient_index] +
+    
+    # Clinical characteristics
+    -0.95 * tb_severity[recipient_index] +
+    1.00 * drug_regimen[recipient_index] +
+    
+    # Baseline interaction
+    0.25 * local_poverty_sat[recipient_index]
+  
+  # Natural exposure
+  eta_natural <- eta_base_r +
+    0.04 * bfp_c +
+    0.30 * bfp_excess
+  
+  p_natural <- plogis(eta_natural)
+  
+  # Shifted exposure
+  bfp_c_s <- (bfp_amount_r + shift_amount) / 100
+  bfp_excess_s <- pmax(bfp_c_s - 6, 0)
+  
+  eta_shifted <- eta_base_r +
+    0.04 * bfp_c_s +
+    0.30 * bfp_excess_s
+  p_shifted <- plogis(eta_shifted)
+  
+  # ---------------------------------------------------------
+  # 7. Calculate Monte Carlo Truth
+  # ---------------------------------------------------------
+  individual_shift_effect <- p_shifted - p_natural
+  shift_effect_truth <- mean(individual_shift_effect)
+  mc_standard_error <- sd(individual_shift_effect) / sqrt(n_recipient)
+  
+  # ---------------------------------------------------------
+  # 8. Compile Results
+  # ---------------------------------------------------------
+  results <- data.frame(
+    truth = shift_effect_truth,
+    std.error = mc_standard_error
+  )
+  
+  return(results)
+}
+
+# Calculate Monte Carlo truth across shift amounts
+shift_amounts <- seq(0, 100, by = 10)
+
+truth_list <- lapply(shift_amounts, function(current_shift){
+  
+  current_truth <- continuous_mc(
+    N_mc = 1e6,
+    shift_amount = current_shift,
+    seed = 99999
+  )
+  
+  data.frame(
+    shift_amount = current_shift,
+    truth = current_truth$truth,
+    truth_mc_se = current_truth$std.error
+  )
+})
+
+# Compile results
+truth_table <- do.call(rbind, truth_list)
+rownames(truth_table) <- NULL
+
+truth_table
+```
+

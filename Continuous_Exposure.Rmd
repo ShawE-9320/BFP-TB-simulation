@@ -1,0 +1,2427 @@
+---
+title: "Continuous"
+author: '25055881'
+date: "2026-07-24"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r R libraries}
+# Load necessary library
+library(withr)
+library(dplyr)
+library(tidyverse)
+library(generics)
+# Load visualization libraries
+library(ggplot2)
+library(tidyr)
+library(scales)
+library(grid)
+# Load Super Learner libraries
+library(SuperLearner)
+library(ranger)
+# Load libraries for continuous exposures
+library(lmtp)
+```
+
+```{r Continuous-exposure-setup}
+# ---------------------------------------------------------
+# Continuous Exposure Setup
+# ---------------------------------------------------------
+# Monte Carlo truth
+truth_50_result <- continuous_mc(N_mc = 1e6, shift_amount = 50, seed = 999999)
+truth_50 <- truth_50_result$truth[1]
+truth_50_mc_se <- truth_50_result$std.error[1]
+
+truth_100_result <- continuous_mc(N_mc = 1e6, shift_amount = 100, seed = 999999)
+truth_100 <- truth_100_result$truth[1]
+truth_100_mc_se <- truth_100_result$std.error[1]
+
+# Target population
+tb_recipient <- subset(tb_data, receive_bfp == 1)
+
+# Shift amounts
+shift_amounts <- seq(0, 100, by = 10)
+
+# ---------------------------------------------------------
+# Shift Policy
+# ---------------------------------------------------------
+# Define an additive shift policy
+shift_policy <- function(shift_amount){
+  force(shift_amount)
+  function(data, trt) data[[trt]] + shift_amount
+}
+
+# ---------------------------------------------------------
+# Treatment Models
+# ---------------------------------------------------------
+baseline_g_correct <- c(
+  "local_area",
+  "sev_c",
+  "sev_c2",
+  "poverty_sat",
+  "wealth_gap",
+  "local_sev"
+)
+
+baseline_g_misspecified <- c(
+  "local_area",
+  "sev_c",
+  "income"
+)
+
+# ---------------------------------------------------------
+# Density-Ratio Weights
+# ---------------------------------------------------------
+# Estimate density-ratio weights and weight diagnostics
+fit_ipw_weights <- function(data, trt, outcome, baseline, shift_amount,
+                            outcome_type = "binomial", learners_trt = "SL.glm",
+                            learners_outcome = "SL.mean", folds = 5, trim = 1,
+                            learner_folds = 2, fit_seed = 2026){
+  
+  if (shift_amount == 0) {
+    w_ipw <- rep(1, nrow(data))
+  } else {
+    policy_current <- shift_policy(shift_amount)
+    
+    set.seed(fit_seed)
+    
+    fit_ratio <- lmtp_sdr(
+      data = data,
+      trt = trt,
+      outcome = outcome,
+      baseline = baseline,
+      shift = policy_current,
+      mtp = TRUE,
+      outcome_type = outcome_type,
+      learners_trt = learners_trt,
+      learners_outcome = learners_outcome,
+      folds = folds,
+      control = lmtp_control(
+        .trim = trim,
+        .learners_trt_folds = learner_folds,
+        .learners_outcome_folds = learner_folds,
+        .info = FALSE
+      )
+    )
+    
+    w_ipw <- drop(fit_ratio$density_ratios[, 1])
+  }
+  
+  ESS <- sum(w_ipw)^2 / sum(w_ipw^2)
+  
+  list(
+    weights = w_ipw,
+    weight_summary = data.frame(
+      mean_weight = mean(w_ipw),
+      sd_weight = sd(w_ipw),
+      p95_weight = unname(quantile(w_ipw, 0.95)),
+      p99_weight = unname(quantile(w_ipw, 0.99)),
+      max_weight = max(w_ipw),
+      ESS = ESS,
+      ESS_ratio = ESS / length(w_ipw)
+    )
+  )
+}
+```
+
+```{r IPW-Diagnostics}
+# ---------------------------------------------------------
+# Continuous IPW Diagnostics
+# ---------------------------------------------------------
+# Generate diagnostic dataset
+tb_data_55 <- tb_dat_c(size = 5000, seed = 55)
+tb_recipient_55 <- subset(tb_data_55, receive_bfp == 1)
+
+# Observed and shifted exposure
+a_natural <- tb_recipient_55$bfp_amount
+a_shifted <- a_natural + 50
+
+# Estimate density-ratio weights
+ipw_weight_fit <- fit_ipw_weights(
+  data = tb_recipient_55,
+  trt = "bfp_amount",
+  outcome = "treatment_success",
+  baseline = baseline_g_correct,
+  shift_amount = 50,
+  outcome_type = "binomial",
+  learners_trt = "SL.glm",
+  learners_outcome = "SL.mean",
+  folds = 5,
+  trim = 1,
+  learner_folds = 2,
+  fit_seed = 2026
+)
+
+ipw_weight_fit$weight_summary
+
+# ---------------------------------------------------------
+# Density-Ratio Weight Diagnostics
+# ---------------------------------------------------------
+w_ipw <- ipw_weight_fit$weights
+weight_plot_data <- data.frame(weight = w_ipw)
+
+weight_hist_plot <- ggplot(weight_plot_data, aes(x = weight)) +
+  geom_histogram(
+    bins = 50,
+    boundary = 0,
+    fill = "#4C78A8",
+    colour = "white",
+    linewidth = 0.25,
+    alpha = 0.9
+  ) +
+  labs(x = "Weight", y = "Count") +
+  theme_classic()
+
+weight_hist_plot
+
+# ---------------------------------------------------------
+# Exposure Distribution Diagnostics
+# ---------------------------------------------------------
+# Construct observed and target exposure distributions
+exposure_balance_data <- bind_rows(
+  data.frame(
+    bfp_amount = a_natural,
+    panel = "Before adjustment",
+    distribution = "Observed exposure",
+    weight = 1
+  ),
+  data.frame(
+    bfp_amount = a_shifted,
+    panel = "Before adjustment",
+    distribution = "Target exposure",
+    weight = 1
+  ),
+  data.frame(
+    bfp_amount = a_natural,
+    panel = "After adjustment",
+    distribution = "Observed exposure",
+    weight = w_ipw
+  ),
+  data.frame(
+    bfp_amount = a_shifted,
+    panel = "After adjustment",
+    distribution = "Target exposure",
+    weight = 1
+  )
+)
+
+# Set panel and legend order
+exposure_balance_data$panel <- factor(
+  exposure_balance_data$panel,
+  levels = c("Before adjustment", "After adjustment")
+)
+
+exposure_balance_data$distribution <- factor(
+  exposure_balance_data$distribution,
+  levels = c("Observed exposure", "Target exposure")
+)
+
+exposure_density_plot <- ggplot(
+  exposure_balance_data,
+  aes(x = bfp_amount, weight = weight, colour = distribution)
+) +
+  geom_density(linewidth = 1.1, adjust = 1, key_glyph = "path") +
+  facet_wrap(~ panel, nrow = 1) +
+  scale_colour_manual(
+    values = c(
+      "Observed exposure" = "#F8766D",
+      "Target exposure" = "#00BFC4"
+    )
+  ) +
+  labs(x = "BFP amount", y = "Density", colour = NULL) +
+  guides(
+    colour = guide_legend(
+      override.aes = list(linewidth = 1.2, linetype = "solid")
+    )
+  ) +
+  theme_classic() +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(size = 11, face = "bold"),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(size = 10),
+    legend.text = element_text(size = 10),
+    legend.position = "bottom",
+    legend.key.width = unit(1.5, "cm"),
+    panel.spacing = unit(1.2, "cm")
+  )
+
+exposure_density_plot
+
+```
+
+```{r IPW-main-results}
+# ---------------------------------------------------------
+# Continuous IPW Estimation
+# ---------------------------------------------------------
+# Calculate one IPW point estimate
+ipw_cont_point <- function(data, trt, outcome, baseline, shift_amount,
+                           outcome_type = "binomial", learners_trt = "SL.glm",
+                           learners_outcome = "SL.mean", folds = 5, trim = 1,
+                           learner_folds = 2, fit_seed = 2026){
+  
+  fitted_weights <- fit_ipw_weights(
+    data = data,
+    trt = trt,
+    outcome = outcome,
+    baseline = baseline,
+    shift_amount = shift_amount,
+    outcome_type = outcome_type,
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    trim = trim,
+    learner_folds = learner_folds,
+    fit_seed = fit_seed
+  )
+  
+  w_ipw <- fitted_weights$weights
+  Y <- data[[outcome]]
+  
+  estimate <- weighted.mean(Y, w = w_ipw) - mean(Y)
+  
+  data.frame(
+    estimate = estimate,
+    mean_weight = fitted_weights$weight_summary$mean_weight,
+    sd_weight = fitted_weights$weight_summary$sd_weight,
+    max_weight = fitted_weights$weight_summary$max_weight,
+    ESS = fitted_weights$weight_summary$ESS,
+    ESS_ratio = fitted_weights$weight_summary$ESS_ratio
+  )
+}
+
+# Bootstrap IPW inference
+ipw_cont_boot <- function(data, trt, outcome, baseline, shift_amount = 50,
+                          outcome_type = "binomial", learners_trt = "SL.glm",
+                          learners_outcome = "SL.mean", folds = 5, trim = 1,
+                          learner_folds = 2, B = 100, conf_level = 0.95,
+                          fit_seed = 2026, bootstrap_seed = 12026){
+  
+  n <- nrow(data)
+  
+  # Original-sample estimate
+  original_result <- ipw_cont_point(
+    data = data,
+    trt = trt,
+    outcome = outcome,
+    baseline = baseline,
+    shift_amount = shift_amount,
+    outcome_type = outcome_type,
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    trim = trim,
+    learner_folds = learner_folds,
+    fit_seed = fit_seed
+  )
+  
+  estimate <- original_result$estimate
+  
+  # Generate bootstrap samples
+  set.seed(bootstrap_seed)
+  bootstrap_indices <- replicate(
+    B,
+    sample.int(n = n, size = n, replace = TRUE),
+    simplify = FALSE
+  )
+  bootstrap_fit_seeds <- sample.int(.Machine$integer.max, B)
+  
+  # Bootstrap estimates
+  bootstrap_estimates <- vapply(
+    seq_len(B),
+    function(b){
+      
+      bootstrap_data <- data[bootstrap_indices[[b]], , drop = FALSE]
+      rownames(bootstrap_data) <- NULL
+      
+      bootstrap_result <- ipw_cont_point(
+        data = bootstrap_data,
+        trt = trt,
+        outcome = outcome,
+        baseline = baseline,
+        shift_amount = shift_amount,
+        outcome_type = outcome_type,
+        learners_trt = learners_trt,
+        learners_outcome = learners_outcome,
+        folds = folds,
+        trim = trim,
+        learner_folds = learner_folds,
+        fit_seed = bootstrap_fit_seeds[b]
+      )
+      
+      bootstrap_result$estimate
+    },
+    numeric(1)
+  )
+  
+  # Bootstrap inference
+  std_error <- sd(bootstrap_estimates)
+  critical_value <- qnorm(1 - (1 - conf_level) / 2)
+  conf_low <- estimate - critical_value * std_error
+  conf_high <- estimate + critical_value * std_error
+  
+  data.frame(
+    estimate = estimate,
+    std.error = std_error,
+    conf.low = conf_low,
+    conf.high = conf_high,
+    mean_weight = original_result$mean_weight,
+    sd_weight = original_result$sd_weight,
+    max_weight = original_result$max_weight,
+    ESS = original_result$ESS,
+    ESS_ratio = original_result$ESS_ratio
+  )
+}
+
+# Run IPW simulations
+run_ipw_simulation <- function(data_seeds = 1:100, sample_size = 5000,
+                               baseline_correct, baseline_misspecified,
+                               truth, truth_mc_se, shift_amount = 50,
+                               folds = 5, trim = 1, learner_folds = 2,
+                               B = 100, conf_level = 0.95){
+  
+  model_specifications <- list(
+    Correct = baseline_correct,
+    Misspecified = baseline_misspecified
+  )
+  
+  result_list <- list()
+  result_index <- 0L
+  
+  for (current_seed in data_seeds) {
+    
+    message("Running seed: ", current_seed)
+    
+    current_data <- tb_dat_c(size = sample_size, seed = current_seed)
+    current_recipient <- subset(current_data, receive_bfp == 1)
+    
+    common_fit_seed <- 100000L + current_seed
+    common_bootstrap_seed <- 500000L + current_seed
+    
+    for (current_model in names(model_specifications)) {
+      
+      current_result <- ipw_cont_boot(
+        data = current_recipient,
+        trt = "bfp_amount",
+        outcome = "treatment_success",
+        baseline = model_specifications[[current_model]],
+        shift_amount = shift_amount,
+        outcome_type = "binomial",
+        learners_trt = "SL.glm",
+        learners_outcome = "SL.mean",
+        folds = folds,
+        trim = trim,
+        learner_folds = learner_folds,
+        B = B,
+        conf_level = conf_level,
+        fit_seed = common_fit_seed,
+        bootstrap_seed = common_bootstrap_seed
+      )
+      
+      current_result$data_seed <- current_seed
+      current_result$g_model <- current_model
+      current_result$shift_amount <- shift_amount
+      current_result$n_recipient <- nrow(current_recipient)
+      current_result$truth <- truth
+      current_result$truth_mc_se <- truth_mc_se
+      current_result$estimation_error <- current_result$estimate - truth
+      current_result$squared_error <- (current_result$estimate - truth)^2
+      current_result$ci_width <- current_result$conf.high - current_result$conf.low
+      current_result$covered <- current_result$conf.low <= truth & current_result$conf.high >= truth
+      
+      result_index <- result_index + 1L
+      result_list[[result_index]] <- current_result
+    }
+  }
+  
+  bind_rows(result_list) %>%
+    arrange(g_model, data_seed)
+}
+
+# Run main IPW simulation
+ipw_simulation <- run_ipw_simulation(
+  data_seeds = 1:100,
+  sample_size = 5000,
+  baseline_correct = baseline_g_correct,
+  baseline_misspecified = baseline_g_misspecified,
+  truth = truth_50,
+  truth_mc_se = truth_50_mc_se,
+  shift_amount = 50,   # Change to 100 and use truth_100 for the additional shift analysis
+  folds = 5,
+  trim = 1,
+  learner_folds = 2,
+  B = 100,
+  conf_level = 0.95
+)
+
+# Calculate IPW performance metrics
+make_ipw_metrics <- function(simulation_table){
+  
+  simulation_table %>%
+    group_by(g_model, shift_amount) %>%
+    summarise(
+      n_simulation = n(),
+      truth = first(truth),
+      truth_mc_se = first(truth_mc_se),
+      mean_estimate = mean(estimate),
+      bias = mean(estimate - truth),
+      empirical_sd = sd(estimate),
+      average_se = mean(std.error),
+      rmse = sqrt(mean((estimate - truth)^2)),
+      coverage = mean(covered),
+      average_ci_width = mean(ci_width),
+      average_ess = mean(ESS),
+      average_ess_ratio = mean(ESS_ratio),
+      median_max_weight = median(max_weight),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      empirical_sd_over_average_se = empirical_sd / average_se,
+      mcse_bias = empirical_sd / sqrt(n_simulation),
+      mcse_coverage = sqrt(coverage * (1 - coverage) / n_simulation)
+    ) %>%
+    arrange(g_model, shift_amount)
+}
+
+ipw_metrics <- make_ipw_metrics(ipw_simulation)
+```
+
+```{r IPW-shift-amount-analysis}
+# ---------------------------------------------------------
+# IPW Shift-Amount Analysis
+# ---------------------------------------------------------
+# Construct the true shift-effect curve
+truth_curve <- bind_rows(
+  lapply(shift_amounts, function(current_shift){
+    
+    current_truth <- continuous_mc(
+      N_mc = 1e6,
+      shift_amount = current_shift,
+      seed = 999999
+    )
+    
+    data.frame(
+      shift_amount = current_shift,
+      truth = current_truth$truth[1],
+      truth_mc_se = current_truth$std.error[1]
+    )
+  })
+)
+
+# Run IPW simulations across shift amounts
+run_ipw_curve_simulation <- function(data_seeds = 1:100, shift_amounts = seq(0, 100, by = 10),
+                                     sample_size = 5000, baseline_correct,
+                                     baseline_misspecified, folds = 5, trim = 1,
+                                     learner_folds = 2){
+  
+  model_specifications <- list(
+    Correct = baseline_correct,
+    Misspecified = baseline_misspecified
+  )
+  
+  result_list <- list()
+  result_index <- 0L
+  
+  for (current_seed in data_seeds) {
+    
+    message("Running seed: ", current_seed)
+    
+    current_data <- tb_dat_c(size = sample_size, seed = current_seed)
+    current_recipient <- subset(current_data, receive_bfp == 1)
+    
+    for (current_shift in shift_amounts) {
+      
+      common_fit_seed <- 100000L + current_seed * 1000L + current_shift
+      
+      for (current_model in names(model_specifications)) {
+        
+        current_result <- ipw_cont_point(
+          data = current_recipient,
+          trt = "bfp_amount",
+          outcome = "treatment_success",
+          baseline = model_specifications[[current_model]],
+          shift_amount = current_shift,
+          outcome_type = "binomial",
+          learners_trt = "SL.glm",
+          learners_outcome = "SL.mean",
+          folds = folds,
+          trim = trim,
+          learner_folds = learner_folds,
+          fit_seed = common_fit_seed
+        )
+        
+        current_result$data_seed <- current_seed
+        current_result$g_model <- current_model
+        current_result$shift_amount <- current_shift
+        current_result$n_recipient <- nrow(current_recipient)
+        
+        result_index <- result_index + 1L
+        result_list[[result_index]] <- current_result
+      }
+    }
+  }
+  
+  bind_rows(result_list) %>%
+    arrange(g_model, shift_amount, data_seed)
+}
+
+# Run IPW shift-amount simulations
+ipw_curve_results <- run_ipw_curve_simulation(
+  data_seeds = 1:100,
+  shift_amounts = shift_amounts,
+  sample_size = 5000,
+  baseline_correct = baseline_g_correct,
+  baseline_misspecified = baseline_g_misspecified,
+  folds = 5,
+  trim = 1,
+  learner_folds = 2
+)
+
+# Summarise IPW shift curves
+ipw_curve_summary <- ipw_curve_results %>%
+  group_by(g_model, shift_amount) %>%
+  summarise(
+    n_simulation = n(),
+    mean_estimate = mean(estimate),
+    empirical_sd = sd(estimate),
+    average_ess = mean(ESS),
+    average_ess_ratio = mean(ESS_ratio),
+    median_max_weight = median(max_weight),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    conf.low = mean_estimate - qnorm(0.975) * empirical_sd,
+    conf.high = mean_estimate + qnorm(0.975) * empirical_sd
+  ) %>%
+  left_join(truth_curve, by = "shift_amount") %>%
+  mutate(bias = mean_estimate - truth) %>%
+  arrange(g_model, shift_amount)
+```
+
+```{r DR-estimators-setup}
+# ---------------------------------------------------------
+# Continuous DR Setup
+# ---------------------------------------------------------
+# Baseline covariates supplied to lmtp
+baseline_all <- c(
+  "state",
+  "age_c",
+  "age_c2",
+  "sex",
+  "local_area",
+  "education_c",
+  "comorbidities",
+  "income",
+  "log_income_c",
+  "poverty_sat",
+  "wealth_gap",
+  "wealth_gap2",
+  "sev_c",
+  "sev_c2",
+  "sev_excess2",
+  "local_poverty_sat",
+  "local_sev",
+  "tb_severity",
+  "drug_regimen"
+)
+
+# ---------------------------------------------------------
+# Treatment Model Designs
+# ---------------------------------------------------------
+# Correct treatment model
+design_g_correct <- function(X){
+  data.frame(
+    bfp_amount = X$bfp_amount,
+    local_area = X$local_area,
+    sev_c = X$sev_c,
+    sev_c2 = X$sev_c2,
+    poverty_sat = X$poverty_sat,
+    wealth_gap = X$wealth_gap,
+    local_sev = X$local_sev
+  )
+}
+
+# Misspecified treatment model
+design_g_misspecified <- function(X){
+  data.frame(
+    bfp_amount = X$bfp_amount,
+    local_area = X$local_area,
+    sev_c = X$sev_c,
+    income = X$income
+  )
+}
+
+# ---------------------------------------------------------
+# Outcome Model Designs
+# ---------------------------------------------------------
+# Correct outcome model
+design_Q_correct <- function(X){
+  data.frame(
+    bfp_c = X$bfp_amount / 100,
+    bfp_excess = pmax(X$bfp_amount / 100 - 6, 0),
+    state = X$state,
+    age_c = X$age_c,
+    age_c2 = X$age_c2,
+    sex = X$sex,
+    local_area = X$local_area,
+    education_c = X$education_c,
+    comorbidities = X$comorbidities,
+    log_income_c = X$log_income_c,
+    poverty_sat = X$poverty_sat,
+    wealth_gap2 = X$wealth_gap2,
+    sev_c = X$sev_c,
+    sev_excess2 = X$sev_excess2,
+    local_poverty_sat = X$local_poverty_sat,
+    tb_severity = X$tb_severity,
+    drug_regimen = X$drug_regimen
+  )
+}
+
+# Misspecified outcome model
+design_Q_misspecified <- function(X){
+  data.frame(
+    bfp_c = X$bfp_amount / 100,
+    state = X$state,
+    age_c = X$age_c,
+    sex = X$sex,
+    local_area = X$local_area,
+    education_c = X$education_c,
+    comorbidities = X$comorbidities,
+    income = X$income,
+    sev_c = X$sev_c,
+    tb_severity = X$tb_severity,
+    drug_regimen = X$drug_regimen
+  )
+}
+
+# ---------------------------------------------------------
+# Custom GLM Learner
+# ---------------------------------------------------------
+# Fit a GLM using a custom design matrix
+fit_custom_glm <- function(Y, X, newX, family, obsWeights, design_function, learner_class){
+  
+  X_design <- design_function(X)
+  newX_design <- design_function(newX)
+  
+  fitting_data <- data.frame(
+    Y = Y,
+    X_design,
+    check.names = FALSE
+  )
+  
+  fitted_model <- glm(
+    Y ~ .,
+    data = fitting_data,
+    family = family,
+    weights = obsWeights
+  )
+  
+  predictions <- predict(fitted_model, newdata = newX_design, type = "response")
+  
+  fit_object <- list(object = fitted_model)
+  class(fit_object) <- learner_class
+  
+  list(
+    pred = as.numeric(predictions),
+    fit = fit_object
+  )
+}
+
+# ---------------------------------------------------------
+# Treatment Model Learners
+# ---------------------------------------------------------
+# Correct treatment learner
+SL.g.correct <- function(Y, X, newX, family, obsWeights, ...){
+  fit_custom_glm(
+    Y = Y,
+    X = X,
+    newX = newX,
+    family = family,
+    obsWeights = obsWeights,
+    design_function = design_g_correct,
+    learner_class = "SL.g.correct"
+  )
+}
+
+predict.SL.g.correct <- function(object, newdata, ...){
+  newX_design <- design_g_correct(newdata)
+  as.numeric(predict(object$object, newdata = newX_design, type = "response"))
+}
+
+# Misspecified treatment learner
+SL.g.misspecified <- function(Y, X, newX, family, obsWeights, ...){
+  fit_custom_glm(
+    Y = Y,
+    X = X,
+    newX = newX,
+    family = family,
+    obsWeights = obsWeights,
+    design_function = design_g_misspecified,
+    learner_class = "SL.g.misspecified"
+  )
+}
+
+predict.SL.g.misspecified <- function(object, newdata, ...){
+  newX_design <- design_g_misspecified(newdata)
+  as.numeric(predict(object$object, newdata = newX_design, type = "response"))
+}
+
+# ---------------------------------------------------------
+# Outcome Model Learners
+# ---------------------------------------------------------
+# Correct outcome learner
+SL.Q.correct <- function(Y, X, newX, family, obsWeights, ...){
+  fit_custom_glm(
+    Y = Y,
+    X = X,
+    newX = newX,
+    family = family,
+    obsWeights = obsWeights,
+    design_function = design_Q_correct,
+    learner_class = "SL.Q.correct"
+  )
+}
+
+predict.SL.Q.correct <- function(object, newdata, ...){
+  newX_design <- design_Q_correct(newdata)
+  as.numeric(predict(object$object, newdata = newX_design, type = "response"))
+}
+
+# Misspecified outcome learner
+SL.Q.misspecified <- function(Y, X, newX, family, obsWeights, ...){
+  fit_custom_glm(
+    Y = Y,
+    X = X,
+    newX = newX,
+    family = family,
+    obsWeights = obsWeights,
+    design_function = design_Q_misspecified,
+    learner_class = "SL.Q.misspecified"
+  )
+}
+
+predict.SL.Q.misspecified <- function(object, newdata, ...){
+  newX_design <- design_Q_misspecified(newdata)
+  as.numeric(predict(object$object, newdata = newX_design, type = "response"))
+}
+
+# ---------------------------------------------------------
+# Double-Robustness Scenarios
+# ---------------------------------------------------------
+scenarios <- data.frame(
+  scenario = c(
+    "Both correct",
+    "g correct, Q misspecified",
+    "g misspecified, Q correct",
+    "Both misspecified"
+  ),
+  learners_trt = c(
+    "SL.g.correct",
+    "SL.g.correct",
+    "SL.g.misspecified",
+    "SL.g.misspecified"
+  ),
+  learners_outcome = c(
+    "SL.Q.correct",
+    "SL.Q.misspecified",
+    "SL.Q.correct",
+    "SL.Q.misspecified"
+  )
+)
+
+# ---------------------------------------------------------
+# lmtp Super Learner Setup
+# ---------------------------------------------------------
+# Allow lmtp to use the custom Super Learner functions
+run_ensemble_custom <- function(data, y, learners, outcome_type, id, folds){
+  
+  family_current <- if (outcome_type == "binomial") binomial() else gaussian()
+  
+  features <- setdiff(names(data), c(id, y))
+  X <- data[, features, drop = FALSE]
+  Y <- data[[y]]
+  
+  sl_fit <- SuperLearner(
+    Y = Y,
+    X = X,
+    family = family_current,
+    SL.library = learners,
+    id = data[[id]],
+    method = "method.NNLS",
+    env = .GlobalEnv,
+    cvControl = SuperLearner.CV.control(V = folds)
+  )
+  
+  class(sl_fit) <- c("lmtp_ensemble", class(sl_fit))
+  sl_fit
+}
+
+# Register custom learners with lmtp
+assignInNamespace(
+  x = "run_ensemble",
+  value = run_ensemble_custom,
+  ns = "lmtp"
+)
+
+```
+
+```{r AIPW-main-results}
+# ---------------------------------------------------------
+# Continuous AIPW Estimation
+# ---------------------------------------------------------
+# Estimate one AIPW shift effect
+aipw_lmtp_inference <- function(data, baseline, shift_amount,
+                                learners_trt, learners_outcome,
+                                folds = 5, learner_folds = 2,
+                                trim = 1, fit_seed = 2026){
+  
+  policy_current <- shift_policy(shift_amount)
+  
+  control_current <- lmtp_control(
+    .trim = trim,
+    .learners_trt_folds = learner_folds,
+    .learners_outcome_folds = learner_folds,
+    .info = FALSE
+  )
+  
+  # Natural-course mean
+  set.seed(fit_seed)
+  
+  fit_natural <- lmtp_sdr(
+    data = data,
+    trt = "bfp_amount",
+    outcome = "treatment_success",
+    baseline = baseline,
+    shift = NULL,
+    mtp = TRUE,
+    outcome_type = "binomial",
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    control = control_current
+  )
+  
+  # Shifted-policy mean
+  set.seed(fit_seed)
+  
+  fit_shifted <- lmtp_sdr(
+    data = data,
+    trt = "bfp_amount",
+    outcome = "treatment_success",
+    baseline = baseline,
+    shift = policy_current,
+    mtp = TRUE,
+    outcome_type = "binomial",
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    control = control_current
+  )
+  
+  # Additive contrast
+  contrast_result <- lmtp_contrast(
+    fit_shifted,
+    ref = fit_natural,
+    type = "additive"
+  )$estimates
+  
+  # Density-ratio diagnostics
+  density_ratio <- drop(fit_shifted$density_ratios[, 1])
+  ESS <- sum(density_ratio)^2 / sum(density_ratio^2)
+  
+  data.frame(
+    estimate = contrast_result$estimate[1],
+    std.error = contrast_result$std.error[1],
+    conf.low = contrast_result$conf.low[1],
+    conf.high = contrast_result$conf.high[1],
+    mean_weight = mean(density_ratio),
+    sd_weight = sd(density_ratio),
+    max_weight = max(density_ratio),
+    ESS = ESS,
+    ESS_ratio = ESS / length(density_ratio)
+  )
+}
+
+# Run AIPW simulations
+run_aipw_simulation <- function(data_seeds = 1:100, sample_size = 5000,
+                                baseline = baseline_all, truth, truth_mc_se,
+                                shift_amount = 50, folds = 5,
+                                learner_folds = 2, trim = 1){
+  
+  result_list <- list()
+  result_index <- 0L
+  
+  for (current_seed in data_seeds) {
+    
+    message("Running seed: ", current_seed)
+    
+    current_data <- tb_dat_c(size = sample_size, seed = current_seed)
+    current_recipient <- subset(current_data, receive_bfp == 1)
+    
+    common_fit_seed <- 100000L + current_seed
+    
+    for (scenario_index in seq_len(nrow(scenarios))) {
+      
+      current_scenario <- scenarios[scenario_index, , drop = FALSE]
+      
+      current_result <- aipw_lmtp_inference(
+        data = current_recipient,
+        baseline = baseline,
+        shift_amount = shift_amount,
+        learners_trt = current_scenario$learners_trt,
+        learners_outcome = current_scenario$learners_outcome,
+        folds = folds,
+        learner_folds = learner_folds,
+        trim = trim,
+        fit_seed = common_fit_seed
+      )
+      
+      current_result$data_seed <- current_seed
+      current_result$scenario <- current_scenario$scenario
+      current_result$shift_amount <- shift_amount
+      current_result$n_recipient <- nrow(current_recipient)
+      current_result$truth <- truth
+      current_result$truth_mc_se <- truth_mc_se
+      current_result$estimation_error <- current_result$estimate - truth
+      current_result$squared_error <- (current_result$estimate - truth)^2
+      current_result$ci_width <- current_result$conf.high - current_result$conf.low
+      current_result$covered <- current_result$conf.low <= truth & current_result$conf.high >= truth
+      
+      result_index <- result_index + 1L
+      result_list[[result_index]] <- current_result
+    }
+  }
+  
+  bind_rows(result_list) %>%
+    mutate(scenario = factor(scenario, levels = scenarios$scenario)) %>%
+    arrange(scenario, data_seed)
+}
+
+# Run main AIPW simulation
+aipw_results <- run_aipw_simulation(
+  data_seeds = 1:100,
+  sample_size = 5000,
+  baseline = baseline_all,
+  truth = truth_50,
+  truth_mc_se = truth_50_mc_se,
+  shift_amount = 50,   # Change to 100 and use truth_100 for the additional shift analysis
+  folds = 5,
+  learner_folds = 2,
+  trim = 1
+)
+
+# Calculate AIPW performance metrics
+aipw_metrics <- aipw_results %>%
+  group_by(scenario) %>%
+  summarise(
+    n_simulation = n(),
+    truth = first(truth),
+    truth_mc_se = first(truth_mc_se),
+    mean_estimate = mean(estimate),
+    bias = mean(estimate - truth),
+    empirical_sd = sd(estimate),
+    average_se = mean(std.error),
+    rmse = sqrt(mean((estimate - truth)^2)),
+    coverage = mean(covered),
+    average_ci_width = mean(ci_width),
+    average_ess = mean(ESS),
+    average_ess_ratio = mean(ESS_ratio),
+    median_max_weight = median(max_weight),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    empirical_sd_over_average_se = empirical_sd / average_se,
+    mcse_bias = empirical_sd / sqrt(n_simulation),
+    mcse_coverage = sqrt(coverage * (1 - coverage) / n_simulation)
+  )
+
+```
+
+```{r AIPW-shift-amount-analysis}
+# ---------------------------------------------------------
+# AIPW Shift-Amount Analysis
+# ---------------------------------------------------------
+# Calculate one AIPW point estimate
+aipw_cont_point <- function(data, baseline, shift_amount, learners_trt,
+                            learners_outcome, folds = 5, learner_folds = 2,
+                            trim = 1, fit_seed = 2026){
+  
+  if (shift_amount == 0) {
+    return(data.frame(
+      estimate = 0,
+      mean_weight = 1,
+      sd_weight = 0,
+      max_weight = 1,
+      ESS = nrow(data),
+      ESS_ratio = 1
+    ))
+  }
+  
+  policy_current <- shift_policy(shift_amount)
+  
+  control_current <- lmtp_control(
+    .trim = trim,
+    .learners_trt_folds = learner_folds,
+    .learners_outcome_folds = learner_folds,
+    .info = FALSE
+  )
+  
+  set.seed(fit_seed)
+  
+  fit_shifted <- lmtp_sdr(
+    data = data,
+    trt = "bfp_amount",
+    outcome = "treatment_success",
+    baseline = baseline,
+    shift = policy_current,
+    mtp = TRUE,
+    outcome_type = "binomial",
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    control = control_current
+  )
+  
+  shifted_mean <- tidy(fit_shifted)$estimate[1]
+  estimate <- shifted_mean - mean(data$treatment_success)
+  
+  density_ratio <- drop(fit_shifted$density_ratios[, 1])
+  ESS <- sum(density_ratio)^2 / sum(density_ratio^2)
+  
+  data.frame(
+    estimate = estimate,
+    mean_weight = mean(density_ratio),
+    sd_weight = sd(density_ratio),
+    max_weight = max(density_ratio),
+    ESS = ESS,
+    ESS_ratio = ESS / length(density_ratio)
+  )
+}
+
+# Run AIPW simulations across shift amounts
+run_aipw_curve_simulation <- function(data_seeds = 1:100,
+                                      shift_amounts = seq(0, 100, by = 10),
+                                      sample_size = 5000,
+                                      baseline = baseline_all,
+                                      folds = 5, learner_folds = 2, trim = 1){
+  
+  result_list <- list()
+  result_index <- 0L
+  
+  for (current_seed in data_seeds) {
+    
+    message("Running seed: ", current_seed)
+    
+    current_data <- tb_dat_c(size = sample_size, seed = current_seed)
+    current_recipient <- subset(current_data, receive_bfp == 1)
+    
+    common_fit_seed <- 100000L + current_seed
+    
+    for (scenario_index in seq_len(nrow(scenarios))) {
+      
+      current_scenario <- scenarios[scenario_index, , drop = FALSE]
+      
+      for (current_shift in shift_amounts) {
+        
+        current_result <- aipw_cont_point(
+          data = current_recipient,
+          baseline = baseline,
+          shift_amount = current_shift,
+          learners_trt = current_scenario$learners_trt,
+          learners_outcome = current_scenario$learners_outcome,
+          folds = folds,
+          learner_folds = learner_folds,
+          trim = trim,
+          fit_seed = common_fit_seed
+        )
+        
+        current_result$data_seed <- current_seed
+        current_result$scenario <- current_scenario$scenario
+        current_result$shift_amount <- current_shift
+        current_result$n_recipient <- nrow(current_recipient)
+        
+        result_index <- result_index + 1L
+        result_list[[result_index]] <- current_result
+      }
+    }
+  }
+  
+  bind_rows(result_list) %>%
+    mutate(scenario = factor(scenario, levels = scenarios$scenario)) %>%
+    arrange(scenario, shift_amount, data_seed)
+}
+
+# Run AIPW shift-amount simulations
+aipw_curve_results <- run_aipw_curve_simulation(
+  data_seeds = 1:100,
+  shift_amounts = shift_amounts,
+  sample_size = 5000,
+  baseline = baseline_all,
+  folds = 5,
+  learner_folds = 2,
+  trim = 1
+)
+
+# Summarise AIPW shift curves
+aipw_curve_summary <- aipw_curve_results %>%
+  group_by(scenario, shift_amount) %>%
+  summarise(
+    n_simulation = n(),
+    mean_estimate = mean(estimate),
+    empirical_sd = sd(estimate),
+    average_ess = mean(ESS),
+    average_ess_ratio = mean(ESS_ratio),
+    median_max_weight = median(max_weight),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    conf.low = mean_estimate - qnorm(0.975) * empirical_sd,
+    conf.high = mean_estimate + qnorm(0.975) * empirical_sd
+  ) %>%
+  left_join(truth_curve, by = "shift_amount") %>%
+  mutate(bias = mean_estimate - truth) %>%
+  arrange(scenario, shift_amount)
+```
+
+```{r TMLE-GLM-main-results}
+# ---------------------------------------------------------
+# Continuous TMLE-GLM Estimation
+# ---------------------------------------------------------
+# Estimate one TMLE-GLM shift effect
+tmle_glm_lmtp_inference <- function(data, baseline, shift_amount,
+                                    learners_trt, learners_outcome,
+                                    folds = 5, learner_folds = 2,
+                                    trim = 1, fit_seed = 2026){
+  
+  policy_current <- shift_policy(shift_amount)
+  
+  control_current <- lmtp_control(
+    .trim = trim,
+    .learners_trt_folds = learner_folds,
+    .learners_outcome_folds = learner_folds,
+    .info = FALSE
+  )
+  
+  # Natural-course mean
+  set.seed(fit_seed)
+  
+  fit_natural <- lmtp_tmle(
+    data = data,
+    trt = "bfp_amount",
+    outcome = "treatment_success",
+    baseline = baseline,
+    shift = NULL,
+    mtp = TRUE,
+    outcome_type = "binomial",
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    control = control_current
+  )
+  
+  # Shifted-policy mean
+  set.seed(fit_seed)
+  
+  fit_shifted <- lmtp_tmle(
+    data = data,
+    trt = "bfp_amount",
+    outcome = "treatment_success",
+    baseline = baseline,
+    shift = policy_current,
+    mtp = TRUE,
+    outcome_type = "binomial",
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    control = control_current
+  )
+  
+  # Additive contrast
+  contrast_result <- lmtp_contrast(
+    fit_shifted,
+    ref = fit_natural,
+    type = "additive"
+  )$estimates
+  
+  # Density-ratio diagnostics
+  density_ratio <- drop(fit_shifted$density_ratios[, 1])
+  ESS <- sum(density_ratio)^2 / sum(density_ratio^2)
+  
+  data.frame(
+    estimate = contrast_result$estimate[1],
+    std.error = contrast_result$std.error[1],
+    conf.low = contrast_result$conf.low[1],
+    conf.high = contrast_result$conf.high[1],
+    mean_weight = mean(density_ratio),
+    sd_weight = sd(density_ratio),
+    max_weight = max(density_ratio),
+    ESS = ESS,
+    ESS_ratio = ESS / length(density_ratio)
+  )
+}
+
+# Run TMLE-GLM simulations
+run_tmle_glm_simulation <- function(data_seeds = 1:100, sample_size = 5000,
+                                    baseline = baseline_all, truth, truth_mc_se,
+                                    shift_amount = 50, folds = 5,
+                                    learner_folds = 2, trim = 1){
+  
+  result_list <- list()
+  result_index <- 0L
+  
+  for (current_seed in data_seeds) {
+    
+    message("Running seed: ", current_seed)
+    
+    current_data <- tb_dat_c(size = sample_size, seed = current_seed)
+    current_recipient <- subset(current_data, receive_bfp == 1)
+    
+    common_fit_seed <- 100000L + current_seed
+    
+    for (scenario_index in seq_len(nrow(scenarios))) {
+      
+      current_scenario <- scenarios[scenario_index, , drop = FALSE]
+      
+      current_result <- tmle_glm_lmtp_inference(
+        data = current_recipient,
+        baseline = baseline,
+        shift_amount = shift_amount,
+        learners_trt = current_scenario$learners_trt,
+        learners_outcome = current_scenario$learners_outcome,
+        folds = folds,
+        learner_folds = learner_folds,
+        trim = trim,
+        fit_seed = common_fit_seed
+      )
+      
+      current_result$data_seed <- current_seed
+      current_result$scenario <- current_scenario$scenario
+      current_result$shift_amount <- shift_amount
+      current_result$n_recipient <- nrow(current_recipient)
+      current_result$truth <- truth
+      current_result$truth_mc_se <- truth_mc_se
+      current_result$estimation_error <- current_result$estimate - truth
+      current_result$squared_error <- (current_result$estimate - truth)^2
+      current_result$ci_width <- current_result$conf.high - current_result$conf.low
+      current_result$covered <- current_result$conf.low <= truth & current_result$conf.high >= truth
+      
+      result_index <- result_index + 1L
+      result_list[[result_index]] <- current_result
+    }
+  }
+  
+  bind_rows(result_list) %>%
+    mutate(scenario = factor(scenario, levels = scenarios$scenario)) %>%
+    arrange(scenario, data_seed)
+}
+
+# Run main TMLE-GLM simulation
+tmle_glm_results <- run_tmle_glm_simulation(
+  data_seeds = 1:100,
+  sample_size = 5000,
+  baseline = baseline_all,
+  truth = truth_50,
+  truth_mc_se = truth_50_mc_se,
+  shift_amount = 50,   # Change to 100 and use truth_100 for the additional shift analysis
+  folds = 5,
+  learner_folds = 2,
+  trim = 1
+)
+
+# Calculate TMLE-GLM performance metrics
+tmle_glm_metrics <- tmle_glm_results %>%
+  group_by(scenario) %>%
+  summarise(
+    n_simulation = n(),
+    truth = first(truth),
+    truth_mc_se = first(truth_mc_se),
+    mean_estimate = mean(estimate),
+    bias = mean(estimate - truth),
+    empirical_sd = sd(estimate),
+    average_se = mean(std.error),
+    rmse = sqrt(mean((estimate - truth)^2)),
+    coverage = mean(covered),
+    average_ci_width = mean(ci_width),
+    average_ess = mean(ESS),
+    average_ess_ratio = mean(ESS_ratio),
+    median_max_weight = median(max_weight),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    empirical_sd_over_average_se = empirical_sd / average_se,
+    mcse_bias = empirical_sd / sqrt(n_simulation),
+    mcse_coverage = sqrt(coverage * (1 - coverage) / n_simulation)
+  )
+
+```
+
+```{r TMLE-GLM-shift-amount-analysis}
+# ---------------------------------------------------------
+# TMLE-GLM Shift-Amount Analysis
+# ---------------------------------------------------------
+# Calculate one TMLE-GLM point estimate
+tmle_glm_cont_point <- function(data, baseline, shift_amount, learners_trt,
+                                learners_outcome, folds = 5, learner_folds = 2,
+                                trim = 1, fit_seed = 2026){
+  
+  if (shift_amount == 0) {
+    return(data.frame(
+      estimate = 0,
+      mean_weight = 1,
+      sd_weight = 0,
+      max_weight = 1,
+      ESS = nrow(data),
+      ESS_ratio = 1
+    ))
+  }
+  
+  policy_current <- shift_policy(shift_amount)
+  
+  control_current <- lmtp_control(
+    .trim = trim,
+    .learners_trt_folds = learner_folds,
+    .learners_outcome_folds = learner_folds,
+    .info = FALSE
+  )
+  
+  set.seed(fit_seed)
+  
+  fit_shifted <- lmtp_tmle(
+    data = data,
+    trt = "bfp_amount",
+    outcome = "treatment_success",
+    baseline = baseline,
+    shift = policy_current,
+    mtp = TRUE,
+    outcome_type = "binomial",
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    control = control_current
+  )
+  
+  shifted_mean <- tidy(fit_shifted)$estimate[1]
+  estimate <- shifted_mean - mean(data$treatment_success)
+  
+  density_ratio <- drop(fit_shifted$density_ratios[, 1])
+  ESS <- sum(density_ratio)^2 / sum(density_ratio^2)
+  
+  data.frame(
+    estimate = estimate,
+    mean_weight = mean(density_ratio),
+    sd_weight = sd(density_ratio),
+    max_weight = max(density_ratio),
+    ESS = ESS,
+    ESS_ratio = ESS / length(density_ratio)
+  )
+}
+
+# Run TMLE-GLM simulations across shift amounts
+run_tmle_glm_curve_simulation <- function(data_seeds = 1:100,
+                                          shift_amounts = seq(0, 100, by = 10),
+                                          sample_size = 5000,
+                                          baseline = baseline_all,
+                                          folds = 5, learner_folds = 2,
+                                          trim = 1){
+  
+  result_list <- list()
+  result_index <- 0L
+  
+  for (current_seed in data_seeds) {
+    
+    message("Running seed: ", current_seed)
+    
+    current_data <- tb_dat_c(size = sample_size, seed = current_seed)
+    current_recipient <- subset(current_data, receive_bfp == 1)
+    
+    common_fit_seed <- 100000L + current_seed
+    
+    for (scenario_index in seq_len(nrow(scenarios))) {
+      
+      current_scenario <- scenarios[scenario_index, , drop = FALSE]
+      
+      for (current_shift in shift_amounts) {
+        
+        current_result <- tmle_glm_cont_point(
+          data = current_recipient,
+          baseline = baseline,
+          shift_amount = current_shift,
+          learners_trt = current_scenario$learners_trt,
+          learners_outcome = current_scenario$learners_outcome,
+          folds = folds,
+          learner_folds = learner_folds,
+          trim = trim,
+          fit_seed = common_fit_seed
+        )
+        
+        current_result$data_seed <- current_seed
+        current_result$scenario <- current_scenario$scenario
+        current_result$shift_amount <- current_shift
+        current_result$n_recipient <- nrow(current_recipient)
+        
+        result_index <- result_index + 1L
+        result_list[[result_index]] <- current_result
+      }
+    }
+  }
+  
+  bind_rows(result_list) %>%
+    mutate(scenario = factor(scenario, levels = scenarios$scenario)) %>%
+    arrange(scenario, shift_amount, data_seed)
+}
+
+# Run TMLE-GLM shift-amount simulations
+tmle_glm_curve_results <- run_tmle_glm_curve_simulation(
+  data_seeds = 1:100,
+  shift_amounts = shift_amounts,
+  sample_size = 5000,
+  baseline = baseline_all,
+  folds = 5,
+  learner_folds = 2,
+  trim = 1
+)
+
+# Summarise TMLE-GLM shift curves
+tmle_glm_curve_summary <- tmle_glm_curve_results %>%
+  group_by(scenario, shift_amount) %>%
+  summarise(
+    n_simulation = n(),
+    mean_estimate = mean(estimate),
+    empirical_sd = sd(estimate),
+    average_ess = mean(ESS),
+    average_ess_ratio = mean(ESS_ratio),
+    median_max_weight = median(max_weight),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    conf.low = mean_estimate - qnorm(0.975) * empirical_sd,
+    conf.high = mean_estimate + qnorm(0.975) * empirical_sd
+  ) %>%
+  left_join(truth_curve, by = "shift_amount") %>%
+  mutate(bias = mean_estimate - truth) %>%
+  arrange(scenario, shift_amount)
+```
+
+```{r TMLE-SL-setup}
+# ---------------------------------------------------------
+# TMLE-SL Setup
+# ---------------------------------------------------------
+# Construct a Super Learner wrapper using a specified design
+design_sl_learner <- function(design_function, base_learner = c("glm", "ranger"),
+                              learner_class, ranger_num_trees = 200L,
+                              ranger_max_depth = NULL, ranger_min_node_size = NULL,
+                              ranger_sample_fraction = NULL){
+  
+  base_learner <- match.arg(base_learner)
+  
+  force(design_function)
+  force(base_learner)
+  force(learner_class)
+  force(ranger_num_trees)
+  force(ranger_max_depth)
+  force(ranger_min_node_size)
+  force(ranger_sample_fraction)
+  
+  function(Y, X, newX, family, obsWeights = rep(1, length(Y)), ...){
+    
+    X_design <- design_function(X)
+    newX_design <- design_function(newX)
+    
+    if (base_learner == "glm") {
+      
+      base_result <- SL.glm(
+        Y = Y,
+        X = X_design,
+        newX = newX_design,
+        family = family,
+        obsWeights = obsWeights,
+        ...
+      )
+      
+    } else {
+      
+      ranger_args <- list(
+        Y = Y,
+        X = X_design,
+        newX = newX_design,
+        family = family,
+        obsWeights = obsWeights,
+        num.trees = ranger_num_trees,
+        verbose = FALSE
+      )
+      
+      if (!is.null(ranger_max_depth)) {
+        ranger_args$max.depth <- ranger_max_depth
+      }
+      
+      if (!is.null(ranger_min_node_size)) {
+        ranger_args$min.node.size <- ranger_min_node_size
+      }
+      
+      if (!is.null(ranger_sample_fraction)) {
+        ranger_args$sample.fraction <- ranger_sample_fraction
+      }
+      
+      ranger_args <- c(ranger_args, list(...))
+      base_result <- do.call(SL.ranger, ranger_args)
+    }
+    
+    wrapped_fit <- list(
+      base_fit = base_result$fit,
+      design_function = design_function
+    )
+    
+    class(wrapped_fit) <- learner_class
+    
+    list(
+      pred = as.numeric(base_result$pred),
+      fit = wrapped_fit
+    )
+  }
+}
+
+# Predict from a design-specific Super Learner
+predict_design_sl <- function(object, newdata, family, ...){
+  
+  newdata_design <- object$design_function(newdata)
+  predictions <- predict(
+    object$base_fit,
+    newdata = newdata_design,
+    family = family,
+    ...
+  )
+  
+  as.numeric(predictions)
+}
+
+# ---------------------------------------------------------
+# Treatment Model Learners
+# ---------------------------------------------------------
+# Correct treatment learners
+SL.g.correct.glm <- design_sl_learner(
+  design_function = design_g_correct,
+  base_learner = "glm",
+  learner_class = "SL.g.correct.glm"
+)
+
+SL.g.correct.ranger <- design_sl_learner(
+  design_function = design_g_correct,
+  base_learner = "ranger",
+  learner_class = "SL.g.correct.ranger",
+  ranger_num_trees = 200L,
+  ranger_max_depth = 5,
+  ranger_min_node_size = 50,
+  ranger_sample_fraction = 0.9
+)
+
+# Misspecified treatment learners
+SL.g.misspecified.glm <- design_sl_learner(
+  design_function = design_g_misspecified,
+  base_learner = "glm",
+  learner_class = "SL.g.misspecified.glm"
+)
+
+SL.g.misspecified.ranger <- design_sl_learner(
+  design_function = design_g_misspecified,
+  base_learner = "ranger",
+  learner_class = "SL.g.misspecified.ranger",
+  ranger_num_trees = 200L,
+  ranger_max_depth = 5,
+  ranger_min_node_size = 50,
+  ranger_sample_fraction = 0.9
+)
+
+# ---------------------------------------------------------
+# Outcome Model Learners
+# ---------------------------------------------------------
+# Correct outcome learners
+SL.Q.correct.glm <- design_sl_learner(
+  design_function = design_Q_correct,
+  base_learner = "glm",
+  learner_class = "SL.Q.correct.glm"
+)
+
+SL.Q.correct.ranger <- design_sl_learner(
+  design_function = design_Q_correct,
+  base_learner = "ranger",
+  learner_class = "SL.Q.correct.ranger",
+  ranger_num_trees = 200L
+)
+
+# Misspecified outcome learners
+SL.Q.misspecified.glm <- design_sl_learner(
+  design_function = design_Q_misspecified,
+  base_learner = "glm",
+  learner_class = "SL.Q.misspecified.glm"
+)
+
+SL.Q.misspecified.ranger <- design_sl_learner(
+  design_function = design_Q_misspecified,
+  base_learner = "ranger",
+  learner_class = "SL.Q.misspecified.ranger",
+  ranger_num_trees = 200L
+)
+
+# ---------------------------------------------------------
+# Prediction Methods
+# ---------------------------------------------------------
+predict.SL.g.correct.glm <- predict_design_sl
+predict.SL.g.correct.ranger <- predict_design_sl
+predict.SL.g.misspecified.glm <- predict_design_sl
+predict.SL.g.misspecified.ranger <- predict_design_sl
+
+predict.SL.Q.correct.glm <- predict_design_sl
+predict.SL.Q.correct.ranger <- predict_design_sl
+predict.SL.Q.misspecified.glm <- predict_design_sl
+predict.SL.Q.misspecified.ranger <- predict_design_sl
+
+# ---------------------------------------------------------
+# Super Learner Libraries
+# ---------------------------------------------------------
+g_library_correct <- c("SL.g.correct.glm", "SL.g.correct.ranger")
+g_library_misspecified <- c("SL.g.misspecified.glm", "SL.g.misspecified.ranger")
+
+Q_library_correct <- c("SL.Q.correct.glm", "SL.Q.correct.ranger")
+Q_library_misspecified <- c("SL.Q.misspecified.glm", "SL.Q.misspecified.ranger")
+
+# ---------------------------------------------------------
+# TMLE-SL Scenarios
+# ---------------------------------------------------------
+tmle_sl_scenarios <- list(
+  "Both correct" = list(
+    learners_trt = g_library_correct,
+    learners_outcome = Q_library_correct
+  ),
+  "g correct, Q misspecified" = list(
+    learners_trt = g_library_correct,
+    learners_outcome = Q_library_misspecified
+  ),
+  "g misspecified, Q correct" = list(
+    learners_trt = g_library_misspecified,
+    learners_outcome = Q_library_correct
+  ),
+  "Both misspecified" = list(
+    learners_trt = g_library_misspecified,
+    learners_outcome = Q_library_misspecified
+  )
+)
+
+# ---------------------------------------------------------
+# TMLE-SL Control
+# ---------------------------------------------------------
+tmle_sl_control <- lmtp_control(
+  .trim = 1,
+  .learners_trt_folds = 2,
+  .learners_outcome_folds = 2,
+  .return_full_fits = FALSE,
+  .discrete = FALSE,
+  .info = FALSE
+)
+```
+
+```{r TMLE-SL-main-results}
+# ---------------------------------------------------------
+# Continuous TMLE-SL Estimation
+# ---------------------------------------------------------
+# Fit one TMLE-SL policy mean
+fit_tmle_sl_policy <- function(data, baseline, shift, learners_trt,
+                               learners_outcome, folds = 5,
+                               learner_folds = 2, trim = 1,
+                               fit_seed = 2026){
+  
+  control_current <- lmtp_control(
+    .trim = trim,
+    .learners_trt_folds = learner_folds,
+    .learners_outcome_folds = learner_folds,
+    .return_full_fits = FALSE,
+    .discrete = FALSE,
+    .info = FALSE
+  )
+  
+  set.seed(fit_seed)
+  
+  lmtp_tmle(
+    data = data,
+    trt = "bfp_amount",
+    outcome = "treatment_success",
+    baseline = baseline,
+    shift = shift,
+    mtp = TRUE,
+    outcome_type = "binomial",
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    control = control_current
+  )
+}
+
+# Extract TMLE-SL contrast and density-ratio diagnostics
+extract_tmle_sl_contrast <- function(fit_shifted, fit_natural){
+  
+  contrast_result <- lmtp_contrast(
+    fit_shifted,
+    ref = fit_natural,
+    type = "additive"
+  )$estimates
+  
+  density_ratio <- drop(fit_shifted$density_ratios[, 1])
+  ESS <- sum(density_ratio)^2 / sum(density_ratio^2)
+  
+  data.frame(
+    estimate = contrast_result$estimate[1],
+    std.error = contrast_result$std.error[1],
+    conf.low = contrast_result$conf.low[1],
+    conf.high = contrast_result$conf.high[1],
+    mean_weight = mean(density_ratio),
+    sd_weight = sd(density_ratio),
+    max_weight = max(density_ratio),
+    ESS = ESS,
+    ESS_ratio = ESS / length(density_ratio)
+  )
+}
+
+# Estimate one TMLE-SL shift effect
+tmle_sl_lmtp_inference <- function(data, baseline, shift_amount,
+                                   learners_trt, learners_outcome,
+                                   folds = 5, learner_folds = 2,
+                                   trim = 1, fit_seed = 2026){
+  
+  policy_current <- shift_policy(shift_amount)
+  
+  # Natural-course mean
+  fit_natural <- fit_tmle_sl_policy(
+    data = data,
+    baseline = baseline,
+    shift = NULL,
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    learner_folds = learner_folds,
+    trim = trim,
+    fit_seed = fit_seed
+  )
+  
+  # Shifted-policy mean
+  fit_shifted <- fit_tmle_sl_policy(
+    data = data,
+    baseline = baseline,
+    shift = policy_current,
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    learner_folds = learner_folds,
+    trim = trim,
+    fit_seed = fit_seed
+  )
+  
+  extract_tmle_sl_contrast(
+    fit_shifted = fit_shifted,
+    fit_natural = fit_natural
+  )
+}
+
+# Run TMLE-SL simulations
+run_tmle_sl_simulation <- function(data_seeds = 1:100, sample_size = 5000,
+                                   baseline = baseline_all, truth, truth_mc_se,
+                                   shift_amount = 50, folds = 5,
+                                   learner_folds = 2, trim = 1){
+  
+  result_list <- list()
+  result_index <- 0L
+  scenario_levels <- names(tmle_sl_scenarios)
+  analysis_variables <- unique(c(baseline, "bfp_amount", "treatment_success"))
+  
+  for (current_seed in data_seeds) {
+    
+    message("Running seed: ", current_seed)
+    
+    current_data <- tb_dat_c(size = sample_size, seed = current_seed)
+    current_recipient <- subset(current_data, receive_bfp == 1)
+    current_analysis_data <- current_recipient[, analysis_variables, drop = FALSE]
+    
+    common_fit_seed <- 100000L + current_seed
+    
+    for (scenario_name in scenario_levels) {
+      
+      current_scenario <- tmle_sl_scenarios[[scenario_name]]
+      
+      current_result <- tmle_sl_lmtp_inference(
+        data = current_analysis_data,
+        baseline = baseline,
+        shift_amount = shift_amount,
+        learners_trt = current_scenario$learners_trt,
+        learners_outcome = current_scenario$learners_outcome,
+        folds = folds,
+        learner_folds = learner_folds,
+        trim = trim,
+        fit_seed = common_fit_seed
+      )
+      
+      current_result$data_seed <- current_seed
+      current_result$scenario <- scenario_name
+      current_result$shift_amount <- shift_amount
+      current_result$n_recipient <- nrow(current_analysis_data)
+      current_result$truth <- truth
+      current_result$truth_mc_se <- truth_mc_se
+      current_result$estimation_error <- current_result$estimate - truth
+      current_result$squared_error <- (current_result$estimate - truth)^2
+      current_result$ci_width <- current_result$conf.high - current_result$conf.low
+      current_result$covered <- current_result$conf.low <= truth & current_result$conf.high >= truth
+      
+      result_index <- result_index + 1L
+      result_list[[result_index]] <- current_result
+    }
+  }
+  
+  bind_rows(result_list) %>%
+    mutate(scenario = factor(scenario, levels = scenario_levels)) %>%
+    arrange(scenario, data_seed)
+}
+
+# Run main TMLE-SL simulation
+tmle_sl_results <- run_tmle_sl_simulation(
+  data_seeds = 1:100,
+  sample_size = 5000,
+  baseline = baseline_all,
+  truth = truth_50,
+  truth_mc_se = truth_50_mc_se,
+  shift_amount = 50,   # Change to 100 and use truth_100 for the additional shift analysis
+  folds = 5,
+  learner_folds = 2,
+  trim = 1
+)
+
+# Calculate TMLE-SL performance metrics
+tmle_sl_metrics <- tmle_sl_results %>%
+  group_by(scenario) %>%
+  summarise(
+    n_simulation = n(),
+    truth = first(truth),
+    truth_mc_se = first(truth_mc_se),
+    mean_estimate = mean(estimate, na.rm = TRUE),
+    bias = mean(estimate - truth, na.rm = TRUE),
+    empirical_sd = sd(estimate, na.rm = TRUE),
+    average_se = mean(std.error, na.rm = TRUE),
+    rmse = sqrt(mean((estimate - truth)^2, na.rm = TRUE)),
+    coverage = mean(covered, na.rm = TRUE),
+    average_ci_width = mean(ci_width, na.rm = TRUE),
+    average_ess = mean(ESS, na.rm = TRUE),
+    average_ess_ratio = mean(ESS_ratio, na.rm = TRUE),
+    median_max_weight = median(max_weight, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    empirical_sd_over_average_se = empirical_sd / average_se,
+    mcse_bias = empirical_sd / sqrt(n_simulation),
+    mcse_coverage = sqrt(coverage * (1 - coverage) / n_simulation)
+  )
+```
+
+```{r TMLE-SL-shift-amount-analysis}
+# ---------------------------------------------------------
+# TMLE-SL Shift-Amount Analysis
+# ---------------------------------------------------------
+# Estimate one TMLE-SL curve
+run_one_tmle_sl_curve <- function(data, baseline, shift_amounts,
+                                  learners_trt, learners_outcome,
+                                  folds = 5, learner_folds = 2,
+                                  trim = 1, fit_seed = 2026){
+  
+  # Fit natural-course model once
+  fit_natural <- fit_tmle_sl_policy(
+    data = data,
+    baseline = baseline,
+    shift = NULL,
+    learners_trt = learners_trt,
+    learners_outcome = learners_outcome,
+    folds = folds,
+    learner_folds = learner_folds,
+    trim = trim,
+    fit_seed = fit_seed
+  )
+  
+  # Fit shifted policies
+  result_list <- lapply(shift_amounts, function(current_shift){
+    
+    if (current_shift == 0) {
+      return(data.frame(
+        shift_amount = 0,
+        estimate = 0,
+        std.error = 0,
+        conf.low = 0,
+        conf.high = 0,
+        mean_weight = 1,
+        sd_weight = 0,
+        max_weight = 1,
+        ESS = nrow(data),
+        ESS_ratio = 1
+      ))
+    }
+    
+    fit_shifted <- fit_tmle_sl_policy(
+      data = data,
+      baseline = baseline,
+      shift = shift_policy(current_shift),
+      learners_trt = learners_trt,
+      learners_outcome = learners_outcome,
+      folds = folds,
+      learner_folds = learner_folds,
+      trim = trim,
+      fit_seed = fit_seed
+    )
+    
+    current_result <- extract_tmle_sl_contrast(
+      fit_shifted = fit_shifted,
+      fit_natural = fit_natural
+    )
+    
+    current_result$shift_amount <- current_shift
+    current_result
+  })
+  
+  bind_rows(result_list) %>%
+    arrange(shift_amount)
+}
+
+# Run TMLE-SL simulations across shift amounts
+run_tmle_sl_curve_simulation <- function(data_seeds = 1:100,
+                                         shift_amounts = seq(0, 100, by = 10),
+                                         sample_size = 5000,
+                                         baseline = baseline_all,
+                                         folds = 5, learner_folds = 2,
+                                         trim = 1){
+  
+  result_list <- list()
+  result_index <- 0L
+  scenario_levels <- names(tmle_sl_scenarios)
+  analysis_variables <- unique(c(baseline, "bfp_amount", "treatment_success"))
+  
+  for (current_seed in data_seeds) {
+    
+    message("Running seed: ", current_seed)
+    
+    current_data <- tb_dat_c(size = sample_size, seed = current_seed)
+    current_recipient <- subset(current_data, receive_bfp == 1)
+    current_analysis_data <- current_recipient[, analysis_variables, drop = FALSE]
+    
+    common_fit_seed <- 200000L + current_seed
+    
+    for (scenario_name in scenario_levels) {
+      
+      current_scenario <- tmle_sl_scenarios[[scenario_name]]
+      
+      current_result <- run_one_tmle_sl_curve(
+        data = current_analysis_data,
+        baseline = baseline,
+        shift_amounts = shift_amounts,
+        learners_trt = current_scenario$learners_trt,
+        learners_outcome = current_scenario$learners_outcome,
+        folds = folds,
+        learner_folds = learner_folds,
+        trim = trim,
+        fit_seed = common_fit_seed
+      )
+      
+      current_result$data_seed <- current_seed
+      current_result$scenario <- scenario_name
+      current_result$n_recipient <- nrow(current_analysis_data)
+      
+      result_index <- result_index + 1L
+      result_list[[result_index]] <- current_result
+    }
+  }
+  
+  bind_rows(result_list) %>%
+    mutate(scenario = factor(scenario, levels = scenario_levels)) %>%
+    arrange(scenario, shift_amount, data_seed)
+}
+
+# Run TMLE-SL shift-amount simulations
+tmle_sl_curve_results <- run_tmle_sl_curve_simulation(
+  data_seeds = 1:100,
+  shift_amounts = shift_amounts,
+  sample_size = 5000,
+  baseline = baseline_all,
+  folds = 5,
+  learner_folds = 2,
+  trim = 1
+)
+
+# Summarise TMLE-SL shift curves
+tmle_sl_curve_summary <- tmle_sl_curve_results %>%
+  group_by(scenario, shift_amount) %>%
+  summarise(
+    n_simulation = n(),
+    mean_estimate = mean(estimate),
+    empirical_sd = sd(estimate),
+    average_ess = mean(ESS),
+    average_ess_ratio = mean(ESS_ratio),
+    median_max_weight = median(max_weight),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    conf.low = mean_estimate - qnorm(0.975) * empirical_sd,
+    conf.high = mean_estimate + qnorm(0.975) * empirical_sd
+  ) %>%
+  left_join(truth_curve, by = "shift_amount") %>%
+  mutate(bias = mean_estimate - truth) %>%
+  arrange(scenario, shift_amount)
+```
+
+```{r Shift-amount-analysis}
+# ---------------------------------------------------------
+# Combined Shift-Amount Analysis
+# ---------------------------------------------------------
+# Prepare IPW results
+ipw_plot_data <- ipw_curve_summary %>%
+  mutate(
+    scenario = ifelse(
+      g_model == "Correct",
+      "Both correct",
+      "Both misspecified"
+    ),
+    method = "IPW"
+  ) %>%
+  select(method, scenario, shift_amount, mean_estimate, conf.low, conf.high, truth)
+
+# Prepare AIPW results
+aipw_plot_data <- aipw_curve_summary %>%
+  mutate(method = "AIPW") %>%
+  select(method, scenario, shift_amount, mean_estimate, conf.low, conf.high, truth)
+
+# Prepare TMLE-GLM results
+tmle_glm_plot_data <- tmle_glm_curve_summary %>%
+  mutate(method = "TMLE (GLM)") %>%
+  select(method, scenario, shift_amount, mean_estimate, conf.low, conf.high, truth)
+
+# Prepare TMLE-SL results
+tmle_sl_plot_data <- tmle_sl_curve_summary %>%
+  mutate(method = "TMLE (SL)") %>%
+  select(method, scenario, shift_amount, mean_estimate, conf.low, conf.high, truth)
+
+# Alternatively, import the curve summaries from saved result files in "continuous-shift-curves".
+
+# Combine all estimators
+all_curve_plot_data <- bind_rows(
+  ipw_plot_data,
+  aipw_plot_data,
+  tmle_glm_plot_data,
+  tmle_sl_plot_data
+) %>%
+  mutate(
+    method = factor(
+      method,
+      levels = c("IPW", "AIPW", "TMLE (GLM)", "TMLE (SL)")
+    )
+  )
+
+# Method colours
+method_colours <- c(
+  "IPW" = "#0072B2",
+  "AIPW" = "#D55E00",
+  "TMLE (GLM)" = "#009E73",
+  "TMLE (SL)" = "#CC79A7"
+)
+
+# Plot shift-effect curves for one scenario
+plot_shift_curve <- function(data, scenario_name){
+  
+  plot_data <- data %>%
+    filter(scenario == scenario_name)
+  
+  ggplot(
+    plot_data,
+    aes(x = shift_amount, y = mean_estimate, colour = method, fill = method)
+  ) +
+    geom_ribbon(
+      aes(ymin = conf.low, ymax = conf.high),
+      alpha = 0.18,
+      colour = NA
+    ) +
+    geom_line(linewidth = 1.1) +
+    geom_point(size = 2.3) +
+    geom_line(aes(y = conf.low), linewidth = 0.55, linetype = "dashed") +
+    geom_line(aes(y = conf.high), linewidth = 0.55, linetype = "dashed") +
+    geom_line(
+      aes(y = truth),
+      linewidth = 0.9,
+      colour = "black",
+      linetype = "longdash"
+    ) +
+    facet_wrap(~ method, ncol = 2) +
+    scale_colour_manual(values = method_colours) +
+    scale_fill_manual(values = method_colours) +
+    scale_x_continuous(breaks = seq(0, 100, by = 20)) +
+    scale_y_continuous(labels = label_percent(accuracy = 0.1)) +
+    labs(
+      x = "Shift amount",
+      y = "Average estimated shift effect"
+    ) +
+    guides(colour = "none", fill = "none") +
+    theme_classic() +
+    theme(
+      strip.background = element_blank(),
+      strip.text = element_text(size = 11, face = "bold"),
+      axis.title = element_text(size = 11),
+      axis.text = element_text(size = 9),
+      panel.spacing = unit(1.1, "cm")
+    )
+}
+
+# Both models correctly specified
+p_shift_curve_cc <- plot_shift_curve(
+  data = all_curve_plot_data,
+  scenario_name = "Both correct"
+)
+
+# Both models misspecified
+p_shift_curve_mm <- plot_shift_curve(
+  data = all_curve_plot_data,
+  scenario_name = "Both misspecified"
+)
+
+p_shift_curve_cc
+p_shift_curve_mm
+```
+
+```{r Sample-size-analysis}
+# ---------------------------------------------------------
+# Continuous Sample-Size Analysis
+# ---------------------------------------------------------
+data_dir <- "continuous-comparison"
+
+# Read and label one simulation result file
+read_cont_result <- function(filename, sample_size_value, method_name){
+  read.csv(
+    file.path(data_dir, filename),
+    stringsAsFactors = FALSE
+  ) %>%
+    mutate(
+      sample_size = sample_size_value,
+      method = method_name
+    )
+}
+
+# IPW results
+ipw_tables <- list(
+  read_cont_result("ipw_cont_results_1000.csv", 1000, "IPW"),
+  read_cont_result("ipw_cont_results_2000.csv", 2000, "IPW"),
+  read_cont_result("ipw_cont_results_5000.csv", 5000, "IPW"),
+  read_cont_result("ipw_cont_results_10000.csv", 10000, "IPW")
+)
+
+# AIPW and TMLE results
+non_ipw_tables <- list(
+  read_cont_result("aipw_cont_results_1000.csv", 1000, "AIPW"),
+  read_cont_result("tmle_glm_cont_results_1000.csv", 1000, "TMLE-GLM"),
+  read_cont_result("tmle_sl_cont_results_1000.csv", 1000, "TMLE-SL"),
+  
+  read_cont_result("aipw_cont_results_2000.csv", 2000, "AIPW"),
+  read_cont_result("tmle_glm_cont_results_2000.csv", 2000, "TMLE-GLM"),
+  read_cont_result("tmle_sl_cont_results_2000.csv", 2000, "TMLE-SL"),
+  
+  read_cont_result("aipw_cont_results_5000.csv", 5000, "AIPW"),
+  read_cont_result("tmle_glm_cont_results_5000.csv", 5000, "TMLE-GLM"),
+  read_cont_result("tmle_sl_cont_results_5000.csv", 5000, "TMLE-SL"),
+  
+  read_cont_result("aipw_cont_results_10000.csv", 10000, "AIPW"),
+  read_cont_result("tmle_glm_cont_results_10000.csv", 10000, "TMLE-GLM"),
+  read_cont_result("tmle_sl_cont_results_10000.csv", 10000, "TMLE-SL")
+)
+
+# ---------------------------------------------------------
+# Combine Simulation Results
+# ---------------------------------------------------------
+ipw_raw <- bind_rows(ipw_tables)
+
+# Expand IPW specifications to match the DR scenarios
+ipw_expanded <- bind_rows(
+  ipw_raw %>% filter(g_model == "Correct") %>% mutate(scenario = "CC"),
+  ipw_raw %>% filter(g_model == "Correct") %>% mutate(scenario = "CM"),
+  ipw_raw %>% filter(g_model == "Misspecified") %>% mutate(scenario = "MC"),
+  ipw_raw %>% filter(g_model == "Misspecified") %>% mutate(scenario = "MM")
+)
+
+non_ipw_raw <- bind_rows(non_ipw_tables) %>%
+  mutate(
+    scenario = case_when(
+      scenario == "Both correct" ~ "CC",
+      scenario == "g correct, Q misspecified" ~ "CM",
+      scenario == "g misspecified, Q correct" ~ "MC",
+      scenario == "Both misspecified" ~ "MM"
+    )
+  )
+
+results_all <- bind_rows(ipw_expanded, non_ipw_raw)
+
+# ---------------------------------------------------------
+# Prepare Plotting Data
+# ---------------------------------------------------------
+sample_size_levels <- c(1000, 2000, 5000, 10000)
+sample_size_labels <- c("1,000", "2,000", "5,000", "10,000")
+scenario_levels <- c("CC", "CM", "MC", "MM")
+method_levels <- c("IPW", "AIPW", "TMLE-GLM", "TMLE-SL")
+
+plot_data <- results_all %>%
+  filter(shift_amount == 50) %>%
+  mutate(estimate_pp = 100 * estimate)
+
+# Calculate empirical intervals across replications
+quantile_summary <- plot_data %>%
+  group_by(sample_size, scenario, method) %>%
+  summarise(
+    mean_estimate_pp = mean(estimate_pp, na.rm = TRUE),
+    q05 = unname(quantile(estimate_pp, 0.05, na.rm = TRUE, type = 8)),
+    q25 = unname(quantile(estimate_pp, 0.25, na.rm = TRUE, type = 8)),
+    q75 = unname(quantile(estimate_pp, 0.75, na.rm = TRUE, type = 8)),
+    q95 = unname(quantile(estimate_pp, 0.95, na.rm = TRUE, type = 8)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    sample_size_plot = factor(
+      sample_size,
+      levels = sample_size_levels,
+      labels = sample_size_labels
+    ),
+    scenario = factor(scenario, levels = scenario_levels),
+    method = factor(method, levels = method_levels)
+  )
+
+# ---------------------------------------------------------
+# Plot Settings
+# ---------------------------------------------------------
+method_colours <- c(
+  "IPW" = "#496D8D",
+  "AIPW" = "#A87532",
+  "TMLE-GLM" = "#527C70",
+  "TMLE-SL" = "#796880"
+)
+
+method_shapes <- c(
+  "IPW" = 16,
+  "AIPW" = 17,
+  "TMLE-GLM" = 15,
+  "TMLE-SL" = 18
+)
+
+# ---------------------------------------------------------
+# Plot Sample-Size Results
+# ---------------------------------------------------------
+# Plot empirical estimates across sample sizes
+plot_continuous_sample_size <- function(data, truth){
+  
+  truth_pp <- 100 * truth
+  
+  raw_range <- range(
+    c(data$q05, data$q95, data$mean_estimate_pp, truth_pp),
+    na.rm = TRUE
+  )
+  
+  range_width <- diff(raw_range)
+  range_padding <- max(0.35, 0.06 * range_width)
+  
+  y_limits <- c(
+    floor((raw_range[1] - range_padding) * 2) / 2,
+    ceiling((raw_range[2] + range_padding) * 2) / 2
+  )
+  
+  y_breaks <- pretty(y_limits, n = 5)
+  dodge_position <- position_dodge(width = 0.72)
+  
+  ggplot(data, aes(x = sample_size_plot, colour = method, group = method)) +
+    geom_hline(
+      yintercept = truth_pp,
+      linetype = "longdash",
+      colour = "grey40",
+      linewidth = 0.40
+    ) +
+    geom_linerange(
+      aes(ymin = q05, ymax = q95),
+      position = dodge_position,
+      linewidth = 0.7,
+      alpha = 0.7,
+      lineend = "round",
+      show.legend = FALSE
+    ) +
+    geom_linerange(
+      aes(ymin = q25, ymax = q75),
+      position = dodge_position,
+      linewidth = 1.40,
+      alpha = 0.95,
+      lineend = "round",
+      show.legend = FALSE
+    ) +
+    geom_point(
+      aes(y = mean_estimate_pp, shape = method),
+      position = dodge_position,
+      size = 2.40,
+      stroke = 0.75
+    ) +
+    facet_wrap(~ scenario, ncol = 2, scales = "fixed") +
+    scale_colour_manual(
+      values = method_colours,
+      breaks = method_levels,
+      limits = method_levels,
+      drop = FALSE,
+      name = NULL
+    ) +
+    scale_shape_manual(
+      values = method_shapes,
+      breaks = method_levels,
+      limits = method_levels,
+      drop = FALSE,
+      name = NULL
+    ) +
+    scale_x_discrete(limits = sample_size_labels, drop = FALSE) +
+    scale_y_continuous(
+      breaks = y_breaks,
+      labels = label_number(accuracy = 1),
+      expand = expansion(mult = c(0.01, 0.02))
+    ) +
+    coord_cartesian(ylim = y_limits, clip = "off") +
+    labs(
+      x = "Sample size",
+      y = "Estimate"
+    ) +
+    guides(
+      colour = guide_legend(nrow = 1, byrow = TRUE, order = 1),
+      shape = guide_legend(nrow = 1, byrow = TRUE, order = 1)
+    ) +
+    theme_classic(base_size = 10.5) +
+    theme(
+      panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.28),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor = element_blank(),
+      strip.background = element_blank(),
+      strip.text = element_text(face = "bold", size = 9.8, colour = "grey20", margin = margin(b = 5)),
+      axis.line = element_line(colour = "grey40", linewidth = 0.38),
+      axis.ticks = element_line(colour = "grey40", linewidth = 0.32),
+      axis.ticks.length = unit(2.5, "pt"),
+      axis.title.x = element_text(size = 10.5, margin = margin(t = 8)),
+      axis.title.y = element_text(size = 10.5, margin = margin(r = 8)),
+      axis.text.x = element_text(size = 9.0, colour = "grey20"),
+      axis.text.y = element_text(size = 9.0, colour = "grey20"),
+      legend.position = "bottom",
+      legend.direction = "horizontal",
+      legend.box = "horizontal",
+      legend.text = element_text(size = 9.2),
+      legend.spacing.x = unit(0.25, "cm"),
+      legend.key.width = unit(1.0, "lines"),
+      legend.key.height = unit(0.8, "lines"),
+      legend.margin = margin(t = 1, r = 0, b = 0, l = 0),
+      panel.spacing = unit(1.0, "lines"),
+      plot.margin = margin(t = 6, r = 8, b = 4, l = 6)
+    )
+}
+
+continuous_sample_size_plot <- plot_continuous_sample_size(
+  data = quantile_summary,
+  truth = truth_50
+)
+
+continuous_sample_size_plot
+```

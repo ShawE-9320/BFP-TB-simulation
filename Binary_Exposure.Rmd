@@ -1,0 +1,1866 @@
+---
+title: "Project"
+author: '25055881'
+date: "2026-06-29"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r R libraries}
+# Load necessary library
+library(withr)
+library(dplyr)
+# Load visualization libraries
+library(ggplot2)
+library(tidyr)
+library(scales)
+library(patchwork)
+library(grid)
+# Load IPTW & A-IPTW libraries
+library(WeightIt)
+library(cobalt)
+library(PSweight)
+# Load TMLE libraries
+library(tmle)
+library(SuperLearner)
+library(ranger)
+```
+
+```{r IPW-Diagnostics}
+# ---------------------------------------------------------
+# 1. Define Propensity Score Models
+# ---------------------------------------------------------
+# Correctly specified PS model
+ps_c <- receive_bfp ~
+  state +
+  age_c +
+  age_c2 +
+  sex +
+  local_area +
+  sev_c +
+  sev_excess2 +
+  log_income_c +
+  poverty_sat +
+  wealth_gap2 +
+  comorbidities +
+  local_poverty_sat +
+  sev_poverty_sat +
+  age_comorbidity
+
+# Misspecified PS model
+ps_m <- receive_bfp ~
+  state +
+  age_c +
+  sex +
+  local_area +
+  sev_c +
+  income +
+  comorbidities
+
+# ---------------------------------------------------------
+# 2. Generate Diagnostic Dataset
+# ---------------------------------------------------------
+tb_data <- tb_dat_b(size = 5000, seed = 74)
+
+# ---------------------------------------------------------
+# 3. Estimate ATE and ATT Weights
+# ---------------------------------------------------------
+# Correctly specified PS model
+ate_iptw_c <- weightit(ps_c, data = tb_data, method = "glm", estimand = "ATE")
+att_iptw_c <- weightit(ps_c, data = tb_data, method = "glm", estimand = "ATT")
+
+# Misspecified PS model
+ate_iptw_m <- weightit(ps_m, data = tb_data, method = "glm", estimand = "ATE")
+att_iptw_m <- weightit(ps_m, data = tb_data, method = "glm", estimand = "ATT")
+
+# Save weights and propensity scores
+tb_data$w_ate_c <- ate_iptw_c$weights
+tb_data$w_att_c <- att_iptw_c$weights
+tb_data$w_ate_m <- ate_iptw_m$weights
+tb_data$w_att_m <- att_iptw_m$weights
+
+tb_data$ps_c_hat <- ate_iptw_c$ps
+tb_data$ps_m_hat <- ate_iptw_m$ps
+
+# ---------------------------------------------------------
+# 4. Propensity Score Overlap
+# ---------------------------------------------------------
+make_bal_density <- function(weightit_object, which_sample, panel_title = NULL, show_x = FALSE, show_y = FALSE, show_legend = FALSE){
+  
+  p <- bal.plot(
+    weightit_object,
+    var.name = "prop.score",
+    which = which_sample,
+    type = "density",
+    mirror = FALSE,
+    grid = FALSE,
+    disp.means = FALSE,
+    position = if (show_legend) "bottom" else "none"
+  ) +
+    labs(
+      title = panel_title,
+      x = if (show_x) "Estimated propensity score" else NULL,
+      y = if (show_y) "density" else NULL,
+      fill = NULL
+    ) +
+    scale_fill_manual(
+      values = c("0" = "#F8766D", "1" = "#00BFC4"),
+      breaks = c("0", "1"),
+      labels = c("Control", "Treated")
+    ) +
+    coord_cartesian(xlim = c(0, 1)) +
+    theme_minimal(base_size = 10) +
+    theme(
+      strip.text = element_blank(),
+      strip.background = element_blank(),
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 10, margin = margin(b = 5)),
+      axis.title = element_text(size = 9),
+      axis.text = element_text(size = 8),
+      plot.margin = margin(4, 4, 4, 4),
+      legend.position = if (show_legend) "bottom" else "none",
+      legend.title = element_blank()
+    )
+  
+  p
+}
+
+# Correctly specified PS model
+p_c_unweighted <- make_bal_density(
+  weightit_object = ate_iptw_c,
+  which_sample = "unadjusted",
+  panel_title = "Unadjusted | Correct PS",
+  show_y = TRUE
+)
+
+p_c_ate <- make_bal_density(
+  weightit_object = ate_iptw_c,
+  which_sample = "adjusted",
+  panel_title = "ATE-adjusted | Correct PS"
+)
+
+p_c_att <- make_bal_density(
+  weightit_object = att_iptw_c,
+  which_sample = "adjusted",
+  panel_title = "ATT-adjusted | Correct PS"
+)
+
+# Misspecified PS model
+p_m_unweighted <- make_bal_density(
+  weightit_object = ate_iptw_m,
+  which_sample = "unadjusted",
+  panel_title = "Unadjusted | Misspec. PS",
+  show_y = TRUE
+)
+
+p_m_ate <- make_bal_density(
+  weightit_object = ate_iptw_m,
+  which_sample = "adjusted",
+  panel_title = "ATE-adjusted | Misspec. PS",
+  show_x = TRUE
+)
+
+p_m_att <- make_bal_density(
+  weightit_object = att_iptw_m,
+  which_sample = "adjusted",
+  panel_title = "ATT-adjusted | Misspec. PS",
+  show_legend = TRUE
+)
+
+# Overlap plot: 2 rows * 3 columns
+overlap_plot <- wrap_plots(
+  p_c_unweighted,
+  p_c_ate,
+  p_c_att,
+  
+  plot_spacer(),
+  plot_spacer(),
+  plot_spacer(),
+  
+  p_m_unweighted,
+  p_m_ate,
+  p_m_att,
+  
+  ncol = 3,
+  heights = c(1, 0.04, 1),
+  guides = "collect"
+) &
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8.5),
+    legend.key.height = unit(0.75, "lines"),
+    legend.key.width = unit(1.0, "lines"),
+    legend.spacing.x = unit(0.12, "cm"),
+    plot.margin = margin(t = 3, r = 4, b = 3, l = 4)
+  )
+
+overlap_plot
+
+# ---------------------------------------------------------
+# 5. Weight Distribution
+# ---------------------------------------------------------
+weight_long <- bind_rows(
+  tibble(
+    weight = tb_data$w_ate_c,
+    ps_spec = "Correct",
+    estimand = "ATE",
+    treatment = ifelse(tb_data$receive_bfp == 1, "Treated", "Control")
+  ),
+  tibble(
+    weight = tb_data$w_att_c,
+    ps_spec = "Correct",
+    estimand = "ATT",
+    treatment = ifelse(tb_data$receive_bfp == 1, "Treated", "Control")
+  ),
+  tibble(
+    weight = tb_data$w_ate_m,
+    ps_spec = "Misspecified",
+    estimand = "ATE",
+    treatment = ifelse(tb_data$receive_bfp == 1, "Treated", "Control")
+  ),
+  tibble(
+    weight = tb_data$w_att_m,
+    ps_spec = "Misspecified",
+    estimand = "ATT",
+    treatment = ifelse(tb_data$receive_bfp == 1, "Treated", "Control")
+  )
+)
+
+# Range of x / y axis
+x_cap <- 10
+y_cap <- 0.8
+
+plot_data <- weight_long %>%
+  filter(weight <= x_cap) %>%
+  mutate(
+    ps_label = recode(
+      ps_spec,
+      "Correct" = "Correct",
+      "Misspecified" = "Misspec."
+    ),
+    panel_title = factor(
+      paste0(estimand, " | ", ps_label, " PS"),
+      levels = c(
+        "ATE | Correct PS",
+        "ATT | Correct PS",
+        "ATE | Misspec. PS",
+        "ATT | Misspec. PS"
+      )
+    )
+  )
+
+# Weight histogram: 2 rows * 2 columns
+weight_histogram_plot <- ggplot(plot_data, aes(x = weight, y = after_stat(density), fill = treatment)) +
+  geom_histogram(
+    binwidth = x_cap / 30,
+    boundary = 0,
+    position = "identity",
+    alpha = 0.6,
+    color = "white"
+  ) +
+  facet_wrap(~ panel_title, ncol = 2) +
+  coord_cartesian(xlim = c(0, x_cap), ylim = c(0, y_cap)) +
+  scale_fill_manual(values = c("Control" = "#F8766D", "Treated" = "#00BFC4")) +
+  labs(
+    x = "Weight",
+    y = "Density",
+    fill = NULL
+  ) +
+  theme_classic(base_size = 10) +
+  theme(
+    legend.position = "bottom",
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", size = 10, margin = margin(b = 5)),
+    panel.spacing.x = unit(1.2, "lines"),
+    panel.spacing.y = unit(1.5, "lines"),
+    axis.title = element_text(size = 9),
+    axis.text = element_text(size = 8)
+  )
+
+weight_histogram_plot
+
+# ---------------------------------------------------------
+# 6. Weight Summary
+# ---------------------------------------------------------
+weight_quantiles <- weight_long %>%
+  group_by(ps_spec, estimand, treatment) %>%
+  summarise(
+    Median = quantile(weight, 0.50, na.rm = TRUE),
+    P75 = quantile(weight, 0.75, na.rm = TRUE),
+    P90 = quantile(weight, 0.90, na.rm = TRUE),
+    P95 = quantile(weight, 0.95, na.rm = TRUE),
+    P99 = quantile(weight, 0.99, na.rm = TRUE),
+    P99.5 = quantile(weight, 0.995, na.rm = TRUE),
+    Max = max(weight, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+weight_quantiles
+
+# ---------------------------------------------------------
+# 7. Covariate Balance
+# ---------------------------------------------------------
+main_terms <- c("state", "age_c", "sex", "local_area", "sev_c", "comorbidities", "log_income_c")
+nonlinear_terms <- c("age_c2", "sev_excess2", "poverty_sat", "wealth_gap2")
+interaction_terms <- c("local_poverty_sat", "sev_poverty_sat", "age_comorbidity")
+
+covariate_order <- c(main_terms, nonlinear_terms, interaction_terms)
+
+balance_formula <- reformulate(termlabels = covariate_order, response = "receive_bfp")
+
+group_separators <- c(
+  length(interaction_terms) + 0.5,
+  length(interaction_terms) + length(nonlinear_terms) + 0.5
+)
+
+make_balance <- function(weight_object, estimand){
+  
+  sd_denom <- if (estimand == "ATE") "pooled" else "treated"
+  
+  bal.tab(
+    balance_formula,
+    data = tb_data,
+    weights = weight_object$weights,
+    method = "weighting",
+    estimand = estimand,
+    s.d.denom = sd_denom,
+    continuous = "std",
+    binary = "std",
+    stats = "mean.diffs",
+    abs = TRUE,
+    thresholds = c(m = 0.1),
+    un = TRUE
+  )
+}
+
+bal_ate_c <- make_balance(ate_iptw_c, estimand = "ATE")
+bal_att_c <- make_balance(att_iptw_c, estimand = "ATT")
+bal_ate_m <- make_balance(ate_iptw_m, estimand = "ATE")
+bal_att_m <- make_balance(att_iptw_m, estimand = "ATT")
+
+love_plot <- function(balance_object, panel_title, show_x_title = FALSE){
+  
+  love.plot(
+    balance_object,
+    stats = "mean.diffs",
+    abs = TRUE,
+    thresholds = c(m = 0.1),
+    var.order = NULL,
+    sample.names = c("Unadjusted", "Adjusted"),
+    colors = c("#8C8C8C", "#2F5D8C"),
+    shapes = c(16, 17),
+    size = 2.5,
+    line = FALSE,
+    grid = FALSE,
+    position = "bottom",
+    title = panel_title
+  ) +
+    geom_hline(
+      yintercept = group_separators,
+      colour = "grey60",
+      linewidth = 0.30,
+      linetype = "dashed"
+    ) +
+    labs(
+      x = if (show_x_title) "Abs. SMD" else NULL,
+      y = NULL
+    ) +
+    theme_classic(base_size = 9) +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 10, margin = margin(b = 5)),
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      axis.line.y = element_blank(),
+      axis.title.x = element_text(size = 9, margin = margin(t = 4)),
+      axis.text.x = element_text(size = 8),
+      legend.title = element_blank(),
+      legend.position = "bottom",
+      plot.margin = margin(t = 4, r = 6, b = 4, l = 6)
+    )
+}
+
+p_ate_c <- love_plot(bal_ate_c, panel_title = "ATE | Correct PS", show_x_title = FALSE)
+p_att_c <- love_plot(bal_att_c, panel_title = "ATT | Correct PS", show_x_title = FALSE)
+p_ate_m <- love_plot(bal_ate_m, panel_title = "ATE | Misspecified PS", show_x_title = TRUE)
+p_att_m <- love_plot(bal_att_m, panel_title = "ATT | Misspecified PS", show_x_title = TRUE)
+
+# SMD plot: 2 rows * 2 columns
+SMD_plot <- wrap_plots(
+  p_ate_c,
+  p_att_c,
+  
+  plot_spacer(),
+  plot_spacer(),
+  
+  p_ate_m,
+  p_att_m,
+  
+  ncol = 2,
+  heights = c(1, 0.05, 1),
+  guides = "collect"
+) &
+  theme(
+    legend.position = "bottom",
+    legend.box = "horizontal",
+    legend.text = element_text(size = 8.5),
+    legend.key.width = unit(1.0, "lines"),
+    legend.key.height = unit(0.75, "lines"),
+    legend.spacing.x = unit(0.15, "cm"),
+    plot.title = element_text(face = "bold", size = 10, hjust = 0.5)
+  )
+
+SMD_plot
+```
+
+```{r Binary-exposure-setup}
+# ---------------------------------------------------------
+# 1. Define True Values
+# ---------------------------------------------------------
+ATE_true <- 0.0906
+ATT_true <- 0.0925
+
+# ---------------------------------------------------------
+# 2. Define Model Specifications
+# ---------------------------------------------------------
+# Correctly specified PS model
+ps_c <- receive_bfp ~
+  state +
+  age_c +
+  age_c2 +
+  sex +
+  local_area +
+  sev_c +
+  sev_excess2 +
+  log_income_c +
+  poverty_sat +
+  wealth_gap2 +
+  comorbidities +
+  local_poverty_sat +
+  sev_poverty_sat +
+  age_comorbidity
+
+# Misspecified PS model
+ps_m <- receive_bfp ~
+  state +
+  age_c +
+  sex +
+  local_area +
+  sev_c +
+  income +
+  comorbidities
+
+# Correctly specified outcome model
+out_c <- treatment_success ~
+  state +
+  age_c +
+  age_c2 +
+  sex +
+  local_area +
+  education_c +
+  comorbidities +
+  log_income_c +
+  poverty_sat +
+  wealth_gap2 +
+  sev_c +
+  sev_excess2 +
+  tb_severity +
+  drug_regimen +
+  local_poverty_sat
+
+# Misspecified outcome model
+out_m <- treatment_success ~
+  state +
+  age_c +
+  sex +
+  local_area +
+  education_c +
+  comorbidities +
+  log_income_c +
+  sev_c +
+  tb_severity +
+  drug_regimen
+
+# Correctly specified outcome model for TMLE
+out_c_tmle <- treatment_success ~
+  state +
+  age_c +
+  age_c2 +
+  sex +
+  local_area +
+  education_c +
+  comorbidities +
+  log_income_c +
+  poverty_sat +
+  wealth_gap2 +
+  sev_c +
+  sev_excess2 +
+  tb_severity +
+  drug_regimen +
+  local_poverty_sat +
+  receive_bfp:poverty_sat +
+  receive_bfp:local_area +
+  receive_bfp:tb_severity
+
+# Misspecified outcome model for TMLE
+out_m_tmle <- treatment_success ~
+  state +
+  age +
+  sex +
+  local_area +
+  education +
+  se_vulnerability +
+  income +
+  comorbidities +
+  tb_severity +
+  drug_regimen
+
+# ---------------------------------------------------------
+# 3. Extract Estimation Results
+# ---------------------------------------------------------
+# Extract estimates from PSweight output
+psweight_result <- function(object, contrast = c(-1, 1), type = "DIF"){
+  
+  # Obtain the result table
+  s <- summary(
+    object,
+    contrast = contrast,
+    type = type,
+    CI = TRUE
+  )
+  
+  est_tab <- as.data.frame(s$estimates)
+  
+  # Extract estimate, SE and confidence interval
+  estimate <- as.numeric(est_tab[1, "Estimate"])
+  se_col <- grep("se|std", names(est_tab), ignore.case = TRUE, value = TRUE)
+  se <- as.numeric(est_tab[1, se_col[1]])
+  lower <- as.numeric(est_tab[1, "lwr"])
+  upper <- as.numeric(est_tab[1, "upr"])
+  
+  c(
+    estimate = estimate,
+    se = se,
+    lower = lower,
+    upper = upper
+  )
+}
+
+# Extract estimates from TMLE output
+tmle_result <- function(object, estimand = "ATE"){
+  
+  # Select ATE or ATT results
+  est_obj <- object$estimates[[estimand]]
+  
+  # Extract estimate, SE and confidence interval
+  estimate <- as.numeric(est_obj$psi)
+  se <- sqrt(as.numeric(est_obj$var.psi))
+  lower <- as.numeric(est_obj$CI[1])
+  upper <- as.numeric(est_obj$CI[2])
+  
+  c(
+    estimate = estimate,
+    se = se,
+    lower = lower,
+    upper = upper
+  )
+}
+
+# ---------------------------------------------------------
+# 4. Define TMLE Formulas
+# ---------------------------------------------------------
+# Construct TMLE outcome formula
+tmle_Qform <- function(out_formula, trt = "receive_bfp"){
+  
+  # Extract outcome model terms
+  q_terms <- attr(terms(out_formula), "term.labels")
+  
+  # Replace treatment variable by A
+  q_terms <- gsub(
+    pattern = paste0("\\b", trt, "\\b"),
+    replacement = "A",
+    x = q_terms
+  )
+  
+  # Add treatment main effect
+  q_terms <- unique(c("A", q_terms))
+  
+  as.formula(paste("Y ~", paste(q_terms, collapse = " + ")))
+}
+
+# Construct TMLE propensity score formula
+tmle_gform <- function(ps_formula){
+  
+  # Extract propensity score model terms
+  g_terms <- attr(terms(ps_formula), "term.labels")
+  
+  as.formula(paste("A ~", paste(g_terms, collapse = " + ")))
+}
+
+# Extract covariates from a model formula
+formula_covars <- function(formula, yname = "treatment_success", trt = "receive_bfp"){
+  setdiff(all.vars(formula), c(yname, trt))
+}
+
+# ---------------------------------------------------------
+# 5. Calculate Performance Metrics
+# ---------------------------------------------------------
+# Summarise estimator performance across simulations
+performance_summary <- function(results, true_value){
+  
+  results %>%
+    group_by(estimand, method, scenario, ps_model, out_model) %>%
+    summarise(
+      n_total = n(),
+      mean_estimate = mean(estimate, na.rm = TRUE),
+      bias = mean(estimate - true_value, na.rm = TRUE),
+      empirical_sd = sd(estimate, na.rm = TRUE),
+      mean_model_se = mean(se, na.rm = TRUE),
+      se_ratio = mean_model_se / empirical_sd,
+      rmse = sqrt(mean((estimate - true_value)^2, na.rm = TRUE)),
+      mae = mean(abs(estimate - true_value), na.rm = TRUE),
+      coverage = mean(lower <= true_value & upper >= true_value, na.rm = TRUE),
+      avg_ci_length = mean(upper - lower, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+```
+
+```{r IPW-results}
+# ---------------------------------------------------------
+# 1. Define IPW Specifications
+# ---------------------------------------------------------
+ipw_specs <- list(
+  C = list(ps = ps_c, ps_model = "Correct"),
+  M = list(ps = ps_m, ps_model = "Misspecified")
+)
+
+# ---------------------------------------------------------
+# 2. Define IPW Estimation
+# ---------------------------------------------------------
+# Estimate ATE and ATT using IPW
+run_ipw <- function(data, ps_formula, scenario, ps_label, contrast = c(-1, 1)){
+  
+  # ATE
+  ate_ipw <- PSweight(
+    ps.formula = ps_formula,
+    yname = "treatment_success",
+    data = data,
+    weight = "IPW",
+    augmentation = FALSE,
+    ps.method = "glm"
+  )
+  
+  # ATT
+  att_ipw <- PSweight(
+    ps.formula = ps_formula,
+    yname = "treatment_success",
+    data = data,
+    weight = "treated",
+    trtgrp = "1",
+    augmentation = FALSE,
+    ps.method = "glm"
+  )
+  
+  # Extract results
+  ate_res <- psweight_result(ate_ipw, contrast = contrast)
+  att_res <- psweight_result(att_ipw, contrast = contrast)
+  
+  list(
+    ATE = data.frame(
+      estimand = "ATE",
+      method = "IPW",
+      scenario = scenario,
+      ps_model = ps_label,
+      out_model = "Not used",
+      estimate = unname(ate_res["estimate"]),
+      se = unname(ate_res["se"]),
+      lower = unname(ate_res["lower"]),
+      upper = unname(ate_res["upper"])
+    ),
+    
+    ATT = data.frame(
+      estimand = "ATT",
+      method = "IPW",
+      scenario = scenario,
+      ps_model = ps_label,
+      out_model = "Not used",
+      estimate = unname(att_res["estimate"]),
+      se = unname(att_res["se"]),
+      lower = unname(att_res["lower"]),
+      upper = unname(att_res["upper"])
+    )
+  )
+}
+
+# ---------------------------------------------------------
+# 3. Run IPW Simulations
+# ---------------------------------------------------------
+ipw_runs <- lapply(1:100, function(s){
+  
+  message("Running seed: ", s)
+  
+  dat_s <- tb_dat_b(size = 5000, seed = s)   # Change size to 1000, 2000 or 10000 for sample-size analysis
+  
+  res_s <- lapply(names(ipw_specs), function(sc){
+    
+    spec <- ipw_specs[[sc]]
+    
+    run_ipw(
+      data = dat_s,
+      ps_formula = spec$ps,
+      scenario = sc,
+      ps_label = spec$ps_model,
+      contrast = c(-1, 1)
+    )
+  })
+  
+  list(
+    ATE = bind_rows(lapply(res_s, `[[`, "ATE")) %>%
+      mutate(seed = s, .before = 1),
+    
+    ATT = bind_rows(lapply(res_s, `[[`, "ATT")) %>%
+      mutate(seed = s, .before = 1)
+  )
+})
+
+# ---------------------------------------------------------
+# 4. Compile IPW Results
+# ---------------------------------------------------------
+ATE_ipw_results <- bind_rows(lapply(ipw_runs, `[[`, "ATE"))
+ATT_ipw_results <- bind_rows(lapply(ipw_runs, `[[`, "ATT"))
+
+# ---------------------------------------------------------
+# 5. Calculate Performance Metrics
+# ---------------------------------------------------------
+ATE_ipw_metrics <- performance_summary(
+  results = ATE_ipw_results,
+  true_value = ATE_true
+)
+
+ATT_ipw_metrics <- performance_summary(
+  results = ATT_ipw_results,
+  true_value = ATT_true
+)
+
+ipw_metrics <- bind_rows(
+  ATE_ipw_metrics,
+  ATT_ipw_metrics
+)
+```
+
+```{r AIPW-results}
+# ---------------------------------------------------------
+# 1. Define AIPW Specifications
+# ---------------------------------------------------------
+aipw_specs <- list(
+  CC = list(
+    ps = ps_c,
+    out = out_c,
+    ps_model = "Correct",
+    out_model = "Correct"
+  ),
+  
+  CM = list(
+    ps = ps_c,
+    out = out_m,
+    ps_model = "Correct",
+    out_model = "Misspecified"
+  ),
+  
+  MC = list(
+    ps = ps_m,
+    out = out_c,
+    ps_model = "Misspecified",
+    out_model = "Correct"
+  ),
+  
+  MM = list(
+    ps = ps_m,
+    out = out_m,
+    ps_model = "Misspecified",
+    out_model = "Misspecified"
+  )
+)
+
+# ---------------------------------------------------------
+# 2. Define AIPW Estimation
+# ---------------------------------------------------------
+# Estimate ATE and ATT using AIPW
+run_aipw <- function(data, ps_formula, out_formula, scenario, ps_label, out_label, contrast = c(-1, 1)){
+  
+  # ATE
+  ate_aipw <- PSweight(
+    ps.formula = ps_formula,
+    yname = "treatment_success",
+    data = data,
+    weight = "IPW",
+    augmentation = TRUE,
+    out.formula = out_formula,
+    family = "binomial",
+    ps.method = "glm",
+    out.method = "glm"
+  )
+  
+  # ATT
+  att_aipw <- PSweight(
+    ps.formula = ps_formula,
+    yname = "treatment_success",
+    data = data,
+    weight = "treated",
+    trtgrp = "1",
+    augmentation = TRUE,
+    out.formula = out_formula,
+    family = "binomial",
+    ps.method = "glm",
+    out.method = "glm"
+  )
+  
+  # Extract results
+  ate_res <- psweight_result(ate_aipw, contrast = contrast)
+  att_res <- psweight_result(att_aipw, contrast = contrast)
+  
+  list(
+    ATE = data.frame(
+      estimand = "ATE",
+      method = "AIPW",
+      scenario = scenario,
+      ps_model = ps_label,
+      out_model = out_label,
+      estimate = unname(ate_res["estimate"]),
+      se = unname(ate_res["se"]),
+      lower = unname(ate_res["lower"]),
+      upper = unname(ate_res["upper"])
+    ),
+    
+    ATT = data.frame(
+      estimand = "ATT",
+      method = "AIPW",
+      scenario = scenario,
+      ps_model = ps_label,
+      out_model = out_label,
+      estimate = unname(att_res["estimate"]),
+      se = unname(att_res["se"]),
+      lower = unname(att_res["lower"]),
+      upper = unname(att_res["upper"])
+    )
+  )
+}
+
+# ---------------------------------------------------------
+# 3. Run AIPW Simulations
+# ---------------------------------------------------------
+aipw_runs <- lapply(1:100, function(s){
+  
+  message("Running seed: ", s)
+  
+  dat_s <- tb_dat_b(size = 5000, seed = s)   # Change size to 1000, 2000 or 10000 for sample-size analysis
+  
+  res_s <- lapply(names(aipw_specs), function(sc){
+    
+    spec <- aipw_specs[[sc]]
+    
+    run_aipw(
+      data = dat_s,
+      ps_formula = spec$ps,
+      out_formula = spec$out,
+      scenario = sc,
+      ps_label = spec$ps_model,
+      out_label = spec$out_model,
+      contrast = c(-1, 1)
+    )
+  })
+  
+  list(
+    ATE = bind_rows(lapply(res_s, `[[`, "ATE")) %>%
+      mutate(seed = s, .before = 1),
+    
+    ATT = bind_rows(lapply(res_s, `[[`, "ATT")) %>%
+      mutate(seed = s, .before = 1)
+  )
+})
+
+# ---------------------------------------------------------
+# 4. Compile AIPW Results
+# ---------------------------------------------------------
+ATE_aipw_results <- bind_rows(lapply(aipw_runs, `[[`, "ATE"))
+ATT_aipw_results <- bind_rows(lapply(aipw_runs, `[[`, "ATT"))
+
+# ---------------------------------------------------------
+# 5. Calculate Performance Metrics
+# ---------------------------------------------------------
+ATE_aipw_metrics <- performance_summary(
+  results = ATE_aipw_results,
+  true_value = ATE_true
+)
+
+ATT_aipw_metrics <- performance_summary(
+  results = ATT_aipw_results,
+  true_value = ATT_true
+)
+
+aipw_metrics <- bind_rows(
+  ATE_aipw_metrics,
+  ATT_aipw_metrics
+)
+
+```
+
+```{r TMLE-GLM-results}
+# ---------------------------------------------------------
+# 1. Define TMLE-GLM Specifications
+# ---------------------------------------------------------
+tmle_glm_specs <- list(
+  CC = list(
+    ps = ps_c,
+    out = out_c_tmle,
+    ps_model = "Correct",
+    out_model = "Correct"
+  ),
+  
+  CM = list(
+    ps = ps_c,
+    out = out_m_tmle,
+    ps_model = "Correct",
+    out_model = "Misspecified"
+  ),
+  
+  MC = list(
+    ps = ps_m,
+    out = out_c_tmle,
+    ps_model = "Misspecified",
+    out_model = "Correct"
+  ),
+  
+  MM = list(
+    ps = ps_m,
+    out = out_m_tmle,
+    ps_model = "Misspecified",
+    out_model = "Misspecified"
+  )
+)
+
+# ---------------------------------------------------------
+# 2. Define TMLE-GLM Estimation
+# ---------------------------------------------------------
+# Estimate ATE and ATT using parametric TMLE
+run_tmle_glm <- function(data, ps_formula, out_formula, scenario, ps_label, out_label){
+  
+  # Construct TMLE formulas
+  Qform <- tmle_Qform(out_formula)
+  gform <- tmle_gform(ps_formula)
+  
+  # Select covariates used in either nuisance model
+  W_cols <- unique(c(
+    formula_covars(
+      out_formula,
+      yname = "treatment_success",
+      trt = "receive_bfp"
+    ),
+    formula_covars(
+      ps_formula,
+      yname = "treatment_success",
+      trt = "receive_bfp"
+    )
+  ))
+  
+  Y <- data[["treatment_success"]]
+  A <- data[["receive_bfp"]]
+  W <- data[, W_cols, drop = FALSE]
+  
+  # Fit TMLE
+  tmle_fit <- tmle(
+    Y = Y,
+    A = A,
+    W = W,
+    family = "binomial",
+    Qform = Qform,
+    gform = gform,
+    evalATT = TRUE
+  )
+  
+  # Extract results
+  ate_res <- tmle_result(tmle_fit, estimand = "ATE")
+  att_res <- tmle_result(tmle_fit, estimand = "ATT")
+  
+  list(
+    ATE = data.frame(
+      estimand = "ATE",
+      method = "TMLE-GLM",
+      scenario = scenario,
+      ps_model = ps_label,
+      out_model = out_label,
+      estimate = unname(ate_res["estimate"]),
+      se = unname(ate_res["se"]),
+      lower = unname(ate_res["lower"]),
+      upper = unname(ate_res["upper"])
+    ),
+    
+    ATT = data.frame(
+      estimand = "ATT",
+      method = "TMLE-GLM",
+      scenario = scenario,
+      ps_model = ps_label,
+      out_model = out_label,
+      estimate = unname(att_res["estimate"]),
+      se = unname(att_res["se"]),
+      lower = unname(att_res["lower"]),
+      upper = unname(att_res["upper"])
+    )
+  )
+}
+
+# ---------------------------------------------------------
+# 3. Run TMLE-GLM Simulations
+# ---------------------------------------------------------
+tmle_glm_runs <- lapply(1:100, function(s){
+  
+  message("Running seed: ", s)
+  
+  dat_s <- tb_dat_b(size = 5000, seed = s)   # Change size to 1000, 2000 or 10000 for sample-size analysis
+  
+  res_s <- lapply(names(tmle_glm_specs), function(sc){
+    
+    spec <- tmle_glm_specs[[sc]]
+    
+    run_tmle_glm(
+      data = dat_s,
+      ps_formula = spec$ps,
+      out_formula = spec$out,
+      scenario = sc,
+      ps_label = spec$ps_model,
+      out_label = spec$out_model
+    )
+  })
+  
+  list(
+    ATE = bind_rows(lapply(res_s, `[[`, "ATE")) %>%
+      mutate(seed = s, .before = 1),
+    
+    ATT = bind_rows(lapply(res_s, `[[`, "ATT")) %>%
+      mutate(seed = s, .before = 1)
+  )
+})
+
+# ---------------------------------------------------------
+# 4. Compile TMLE-GLM Results
+# ---------------------------------------------------------
+ATE_tmle_glm_results <- bind_rows(lapply(tmle_glm_runs, `[[`, "ATE"))
+ATT_tmle_glm_results <- bind_rows(lapply(tmle_glm_runs, `[[`, "ATT"))
+
+# ---------------------------------------------------------
+# 5. Calculate Performance Metrics
+# ---------------------------------------------------------
+ATE_tmle_glm_metrics <- performance_summary(
+  results = ATE_tmle_glm_results,
+  true_value = ATE_true
+)
+
+ATT_tmle_glm_metrics <- performance_summary(
+  results = ATT_tmle_glm_results,
+  true_value = ATT_true
+)
+
+tmle_glm_metrics <- bind_rows(
+  ATE_tmle_glm_metrics,
+  ATT_tmle_glm_metrics
+)
+
+```
+
+```{r TMLE-SL-results}
+# ---------------------------------------------------------
+# 1. Define TMLE-SL Specifications
+# ---------------------------------------------------------
+tmle_sl_specs <- list(
+  CC = list(
+    ps = ps_c,
+    out = out_c_tmle,
+    ps_model = "Correct",
+    out_model = "Correct"
+  ),
+  
+  CM = list(
+    ps = ps_c,
+    out = out_m_tmle,
+    ps_model = "Correct",
+    out_model = "Misspecified"
+  ),
+  
+  MC = list(
+    ps = ps_m,
+    out = out_c_tmle,
+    ps_model = "Misspecified",
+    out_model = "Correct"
+  ),
+  
+  MM = list(
+    ps = ps_m,
+    out = out_m_tmle,
+    ps_model = "Misspecified",
+    out_model = "Misspecified"
+  )
+)
+
+# ---------------------------------------------------------
+# 2. Define Super Learner Wrappers
+# ---------------------------------------------------------
+# Fit ranger for the outcome model
+SL.ranger.Q <- function(Y, X, newX, family, obsWeights = rep(1, nrow(X)), id = NULL, ...){
+  
+  Y_fit <- factor(Y, levels = c(0, 1))
+  
+  fit <- ranger(
+    x = as.data.frame(X),
+    y = Y_fit,
+    num.trees = 200,
+    probability = TRUE,
+    case.weights = obsWeights
+  )
+  
+  pred <- predict(
+    fit,
+    data = as.data.frame(newX)
+  )$predictions[, "1"]
+  
+  out <- list(
+    pred = as.numeric(pred),
+    fit = list(object = fit)
+  )
+  
+  class(out$fit) <- "SL.ranger.Q"
+  
+  out
+}
+
+# Predict from the outcome ranger model
+predict.SL.ranger.Q <- function(object, newdata, ...){
+  
+  pred <- predict(
+    object$object,
+    data = as.data.frame(newdata)
+  )$predictions[, "1"]
+  
+  as.numeric(pred)
+}
+
+# Fit ranger for the propensity score model
+SL.ranger.g <- function(Y, X, newX, family, obsWeights = rep(1, nrow(X)), id = NULL, ...){
+  
+  Y_fit <- factor(Y, levels = c(0, 1))
+  
+  fit <- ranger(
+    x = as.data.frame(X),
+    y = Y_fit,
+    num.trees = 200,
+    probability = TRUE,
+    max.depth = 5,
+    min.node.size = 50,
+    sample.fraction = 0.9,
+    replace = TRUE,
+    case.weights = obsWeights
+  )
+  
+  pred <- predict(
+    fit,
+    data = as.data.frame(newX)
+  )$predictions[, "1"]
+  
+  out <- list(
+    pred = as.numeric(pred),
+    fit = list(object = fit)
+  )
+  
+  class(out$fit) <- "SL.ranger.g"
+  
+  out
+}
+
+# Predict from the propensity score ranger model
+predict.SL.ranger.g <- function(object, newdata, ...){
+  
+  pred <- predict(
+    object$object,
+    data = as.data.frame(newdata)
+  )$predictions[, "1"]
+  
+  as.numeric(pred)
+}
+
+# ---------------------------------------------------------
+# 3. Define Super Learner Libraries
+# ---------------------------------------------------------
+Q_library <- c("SL.glm", "SL.ranger.Q")
+g_library <- c("SL.glm", "SL.ranger.g")
+
+# ---------------------------------------------------------
+# 4. Construct Super Learner Design Matrix
+# ---------------------------------------------------------
+# Construct design matrices for Super Learner
+sl_design <- function(data, formula, add_trt = FALSE, trt = "receive_bfp", A_value = NULL){
+  
+  dat <- data
+  
+  # Set treatment value for counterfactual prediction
+  if (!is.null(A_value)) {
+    dat[[trt]] <- A_value
+  }
+  
+  # Extract model terms
+  rhs_terms <- attr(terms(formula), "term.labels")
+  
+  if (add_trt) {
+    rhs_terms <- unique(c(trt, rhs_terms))
+  }
+  
+  mm_formula <- as.formula(
+    paste("~", paste(rhs_terms, collapse = " + "))
+  )
+  
+  X <- model.matrix(mm_formula, data = dat)
+  X <- X[, colnames(X) != "(Intercept)", drop = FALSE]
+  X <- as.data.frame(X)
+  
+  names(X) <- make.names(names(X), unique = TRUE)
+  
+  X
+}
+
+# ---------------------------------------------------------
+# 5. Define TMLE-SL Estimation
+# ---------------------------------------------------------
+# Estimate ATE and ATT using TMLE with Super Learner
+run_tmle_sl <- function(data, ps_formula, out_formula, scenario, ps_label, out_label, tmle_seed){
+  
+  Y <- data[["treatment_success"]]
+  A <- data[["receive_bfp"]]
+  
+  # Select covariates used in either nuisance model
+  W_cols <- unique(c(
+    formula_covars(
+      out_formula,
+      yname = "treatment_success",
+      trt = "receive_bfp"
+    ),
+    formula_covars(
+      ps_formula,
+      yname = "treatment_success",
+      trt = "receive_bfp"
+    )
+  ))
+  
+  W <- data[, W_cols, drop = FALSE]
+  
+  # Construct outcome model matrices
+  X_Q_obs <- sl_design(
+    data = data,
+    formula = out_formula,
+    add_trt = TRUE
+  )
+  
+  X_Q_1 <- sl_design(
+    data = data,
+    formula = out_formula,
+    add_trt = TRUE,
+    A_value = 1
+  )
+  
+  X_Q_0 <- sl_design(
+    data = data,
+    formula = out_formula,
+    add_trt = TRUE,
+    A_value = 0
+  )
+  
+  # Construct propensity score model matrix
+  X_g <- sl_design(
+    data = data,
+    formula = ps_formula
+  )
+  
+  # Fit Super Learner nuisance models
+  sl_fits <- with_seed(tmle_seed, {
+    
+    sl_Q <- SuperLearner(
+      Y = Y,
+      X = X_Q_obs,
+      family = binomial(),
+      SL.library = Q_library,
+      cvControl = list(V = 5)
+    )
+    
+    sl_g <- SuperLearner(
+      Y = A,
+      X = X_g,
+      family = binomial(),
+      SL.library = g_library,
+      cvControl = list(V = 5)
+    )
+    
+    list(Q = sl_Q, g = sl_g)
+  })
+  
+  # Predict initial Q and g
+  Q1W <- as.numeric(predict(sl_fits$Q, newdata = X_Q_1)$pred)
+  Q0W <- as.numeric(predict(sl_fits$Q, newdata = X_Q_0)$pred)
+  g1W <- as.numeric(predict(sl_fits$g, newdata = X_g)$pred)
+  
+  # Bound initial outcome predictions
+  Q1W <- pmin(pmax(Q1W, 1e-6), 1 - 1e-6)
+  Q0W <- pmin(pmax(Q0W, 1e-6), 1 - 1e-6)
+  
+  Q_init <- cbind(
+    Q0W = Q0W,
+    Q1W = Q1W
+  )
+  
+  # Fit TMLE
+  tmle_fit <- with_seed(tmle_seed + 999, {
+    tmle(
+      Y = Y,
+      A = A,
+      W = W,
+      family = "binomial",
+      Q = Q_init,
+      g1W = g1W,
+      evalATT = TRUE,
+      gbound = c(0.025, 0.975)
+    )
+  })
+  
+  # Extract results
+  ate_res <- tmle_result(tmle_fit, estimand = "ATE")
+  att_res <- tmle_result(tmle_fit, estimand = "ATT")
+  
+  list(
+    ATE = data.frame(
+      estimand = "ATE",
+      method = "TMLE-SL",
+      scenario = scenario,
+      ps_model = ps_label,
+      out_model = out_label,
+      estimate = unname(ate_res["estimate"]),
+      se = unname(ate_res["se"]),
+      lower = unname(ate_res["lower"]),
+      upper = unname(ate_res["upper"])
+    ),
+    
+    ATT = data.frame(
+      estimand = "ATT",
+      method = "TMLE-SL",
+      scenario = scenario,
+      ps_model = ps_label,
+      out_model = out_label,
+      estimate = unname(att_res["estimate"]),
+      se = unname(att_res["se"]),
+      lower = unname(att_res["lower"]),
+      upper = unname(att_res["upper"])
+    )
+  )
+}
+
+# ---------------------------------------------------------
+# 6. Run TMLE-SL Simulations
+# ---------------------------------------------------------
+tmle_sl_runs <- lapply(1:100, function(s){
+  
+  message("Running seed: ", s)
+  
+  dat_s <- tb_dat_b(size = 5000, seed = s)   # Change size to 1000, 2000 or 10000 for sample-size analysis
+  
+  res_s <- lapply(seq_along(tmle_sl_specs), function(i){
+    
+    sc <- names(tmle_sl_specs)[i]
+    spec <- tmle_sl_specs[[sc]]
+    
+    run_tmle_sl(
+      data = dat_s,
+      ps_formula = spec$ps,
+      out_formula = spec$out,
+      scenario = sc,
+      ps_label = spec$ps_model,
+      out_label = spec$out_model,
+      tmle_seed = 50000 + 10 * s + i
+    )
+  })
+  
+  list(
+    ATE = bind_rows(lapply(res_s, `[[`, "ATE")) %>%
+      mutate(seed = s, .before = 1),
+    
+    ATT = bind_rows(lapply(res_s, `[[`, "ATT")) %>%
+      mutate(seed = s, .before = 1)
+  )
+})
+
+# ---------------------------------------------------------
+# 7. Compile TMLE-SL Results
+# ---------------------------------------------------------
+ATE_tmle_sl_results <- bind_rows(lapply(tmle_sl_runs, `[[`, "ATE"))
+ATT_tmle_sl_results <- bind_rows(lapply(tmle_sl_runs, `[[`, "ATT"))
+
+# ---------------------------------------------------------
+# 8. Calculate Performance Metrics
+# ---------------------------------------------------------
+ATE_tmle_sl_metrics <- performance_summary(
+  results = ATE_tmle_sl_results,
+  true_value = ATE_true
+)
+
+ATT_tmle_sl_metrics <- performance_summary(
+  results = ATT_tmle_sl_results,
+  true_value = ATT_true
+)
+
+tmle_sl_metrics <- bind_rows(
+  ATE_tmle_sl_metrics,
+  ATT_tmle_sl_metrics
+)
+```
+
+```{r Weight-diagnostics-for-challenging-replication}
+# ---------------------------------------------------------
+# Weight and ESS Diagnostics for Seed = 74
+# ---------------------------------------------------------
+# Generate diagnostic dataset
+tb_data_74 <- tb_dat_b(size = 5000, seed = 74)
+
+# Propensity score specifications
+ps_specs_diag <- list(
+  Correct = ps_c,
+  Misspecified = ps_m
+)
+
+# Calculate effective sample size
+ess <- function(w){
+  sum(w)^2 / sum(w^2)
+}
+
+# Summarise weight distribution and ESS
+weight_summary <- function(g, A, method, estimand, ps_spec){
+  
+  # Construct estimand-specific weights
+  if (estimand == "ATE") {
+    weights <- ifelse(A == 1, 1 / g, 1 / (1 - g))
+    weights_for_tail <- weights
+  } else {
+    weights <- ifelse(A == 1, 1, g / (1 - g))
+    weights_for_tail <- weights[A == 0]
+  }
+  
+  tibble(
+    Method = method,
+    Estimand = estimand,
+    `PS specification` = ps_spec,
+    `Weight P99` = unname(quantile(weights_for_tail, 0.99, na.rm = TRUE)),
+    `Weight Max` = max(weights_for_tail, na.rm = TRUE),
+    `ESS treated` = ess(weights[A == 1]),
+    `ESS untreated` = ess(weights[A == 0])
+  )
+}
+
+# Estimate propensity scores using GLM
+glm_ps <- function(data, ps_formula){
+  
+  g_fit <- glm(
+    formula = ps_formula,
+    data = data,
+    family = binomial()
+  )
+  
+  as.numeric(predict(g_fit, newdata = data, type = "response"))
+}
+
+# Estimate propensity scores using Super Learner
+sl_ps <- function(data, ps_formula, sl_seed = 74){
+  
+  # Construct propensity score model matrix
+  X_g <- sl_design(
+    data = data,
+    formula = ps_formula
+  )
+  
+  # Fit Super Learner
+  g_fit <- with_seed(sl_seed, {
+    SuperLearner(
+      Y = data$receive_bfp,
+      X = X_g,
+      family = binomial(),
+      SL.library = g_library,
+      cvControl = list(V = 5)
+    )
+  })
+  
+  as.numeric(predict(g_fit, newdata = X_g)$pred)
+}
+
+# Construct weight and ESS table
+weight_diagnostics <- function(data, ps_specs, seed = 74){
+  
+  A <- data$receive_bfp
+  output <- list()
+  row_id <- 1
+  
+  for (ps_name in names(ps_specs)) {
+    
+    ps_formula <- ps_specs[[ps_name]]
+    
+    # GLM propensity scores
+    g_glm <- glm_ps(
+      data = data,
+      ps_formula = ps_formula
+    )
+    
+    for (estimand_i in c("ATE", "ATT")) {
+      output[[row_id]] <- weight_summary(
+        g = g_glm,
+        A = A,
+        method = "GLM",
+        estimand = estimand_i,
+        ps_spec = ps_name
+      )
+      
+      row_id <- row_id + 1
+    }
+    
+    # Super Learner propensity scores
+    g_sl <- sl_ps(
+      data = data,
+      ps_formula = ps_formula,
+      sl_seed = seed
+    )
+    
+    for (estimand_i in c("ATE", "ATT")) {
+      output[[row_id]] <- weight_summary(
+        g = g_sl,
+        A = A,
+        method = "SL",
+        estimand = estimand_i,
+        ps_spec = ps_name
+      )
+      
+      row_id <- row_id + 1
+    }
+  }
+  
+  bind_rows(output) %>%
+    mutate(
+      Method = factor(Method, levels = c("GLM", "SL")),
+      Estimand = factor(Estimand, levels = c("ATE", "ATT")),
+      `PS specification` = factor(
+        `PS specification`,
+        levels = c("Correct", "Misspecified")
+      )
+    ) %>%
+    arrange(Estimand, `PS specification`, Method) %>%
+    mutate(
+      across(
+        where(is.numeric),
+        ~ round(.x, 2)
+      )
+    )
+}
+
+weight_diag_seed74 <- weight_diagnostics(
+  data = tb_data_74,
+  ps_specs = ps_specs_diag,
+  seed = 74
+)
+
+weight_diag_seed74
+```
+
+```{r Sample-size-analysis-plot}
+# ---------------------------------------------------------
+# 1. Import Simulation Results
+# ---------------------------------------------------------
+data_dir <- "binary-comparison"
+
+# Read and label one simulation result file
+read_binary_result <- function(filename, sample_size_value, method_name, estimand_name){
+  
+  dat <- read.csv(
+    file.path(data_dir, filename),
+    stringsAsFactors = FALSE
+  )
+  
+  data.frame(
+    seed = dat$seed,
+    estimand = estimand_name,
+    method = method_name,
+    scenario = toupper(dat$scenario),
+    sample_size = sample_size_value,
+    estimate = dat$estimate
+  )
+}
+
+# IPW results
+ipw_tables <- list(
+  
+  # n = 1,000
+  read_binary_result("ipw_ate_results_1000.csv", 1000, "IPW", "ATE"),
+  read_binary_result("ipw_att_results_1000.csv", 1000, "IPW", "ATT"),
+  
+  # n = 2,000
+  read_binary_result("ipw_ate_results_2000.csv", 2000, "IPW", "ATE"),
+  read_binary_result("ipw_att_results_2000.csv", 2000, "IPW", "ATT"),
+  
+  # n = 5,000
+  read_binary_result("ipw_ate_results_5000.csv", 5000, "IPW", "ATE"),
+  read_binary_result("ipw_att_results_5000.csv", 5000, "IPW", "ATT"),
+  
+  # n = 10,000
+  read_binary_result("ipw_ate_results_10000.csv", 10000, "IPW", "ATE"),
+  read_binary_result("ipw_att_results_10000.csv", 10000, "IPW", "ATT")
+)
+
+# AIPW and TMLE results
+non_ipw_tables <- list(
+  
+  # n = 1,000
+  read_binary_result("aipw_ate_results_1000.csv", 1000, "AIPW", "ATE"),
+  read_binary_result("tmle_glm_ate_results_1000.csv", 1000, "TMLE-GLM", "ATE"),
+  read_binary_result("tmle_sl_ate_results_1000.csv", 1000, "TMLE-SL", "ATE"),
+  read_binary_result("aipw_att_results_1000.csv", 1000, "AIPW", "ATT"),
+  read_binary_result("tmle_glm_att_results_1000.csv", 1000, "TMLE-GLM", "ATT"),
+  read_binary_result("tmle_sl_att_results_1000.csv", 1000, "TMLE-SL", "ATT"),
+  
+  # n = 2,000
+  read_binary_result("aipw_ate_results_2000.csv", 2000, "AIPW", "ATE"),
+  read_binary_result("tmle_glm_ate_results_2000.csv", 2000, "TMLE-GLM", "ATE"),
+  read_binary_result("tmle_sl_ate_results_2000.csv", 2000, "TMLE-SL", "ATE"),
+  read_binary_result("aipw_att_results_2000.csv", 2000, "AIPW", "ATT"),
+  read_binary_result("tmle_glm_att_results_2000.csv", 2000, "TMLE-GLM", "ATT"),
+  read_binary_result("tmle_sl_att_results_2000.csv", 2000, "TMLE-SL", "ATT"),
+  
+  # n = 5,000
+  read_binary_result("aipw_ate_results_5000.csv", 5000, "AIPW", "ATE"),
+  read_binary_result("tmle_glm_ate_results_5000.csv", 5000, "TMLE-GLM", "ATE"),
+  read_binary_result("tmle_sl_ate_results_5000.csv", 5000, "TMLE-SL", "ATE"),
+  read_binary_result("aipw_att_results_5000.csv", 5000, "AIPW", "ATT"),
+  read_binary_result("tmle_glm_att_results_5000.csv", 5000, "TMLE-GLM", "ATT"),
+  read_binary_result("tmle_sl_att_results_5000.csv", 5000, "TMLE-SL", "ATT"),
+  
+  # n = 10,000
+  read_binary_result("aipw_ate_results_10000.csv", 10000, "AIPW", "ATE"),
+  read_binary_result("tmle_glm_ate_results_10000.csv", 10000, "TMLE-GLM", "ATE"),
+  read_binary_result("tmle_sl_ate_results_10000.csv", 10000, "TMLE-SL", "ATE"),
+  read_binary_result("aipw_att_results_10000.csv", 10000, "AIPW", "ATT"),
+  read_binary_result("tmle_glm_att_results_10000.csv", 10000, "TMLE-GLM", "ATT"),
+  read_binary_result("tmle_sl_att_results_10000.csv", 10000, "TMLE-SL", "ATT")
+)
+
+# ---------------------------------------------------------
+# 2. Combine Simulation Results
+# ---------------------------------------------------------
+ipw_raw <- bind_rows(ipw_tables)
+
+# Expand IPW scenarios to match the DR scenarios
+ipw_expanded <- bind_rows(
+  ipw_raw %>% filter(scenario == "C") %>% mutate(scenario = "CC"),
+  ipw_raw %>% filter(scenario == "C") %>% mutate(scenario = "CM"),
+  ipw_raw %>% filter(scenario == "M") %>% mutate(scenario = "MC"),
+  ipw_raw %>% filter(scenario == "M") %>% mutate(scenario = "MM")
+)
+
+non_ipw_raw <- bind_rows(non_ipw_tables)
+
+results_all <- bind_rows(
+  ipw_expanded,
+  non_ipw_raw
+)
+
+# ---------------------------------------------------------
+# 3. Prepare Plotting Data
+# ---------------------------------------------------------
+sample_size_levels <- c(1000, 2000, 5000, 10000)
+sample_size_labels <- c("1,000", "2,000", "5,000", "10,000")
+scenario_levels <- c("CC", "CM", "MC", "MM")
+method_levels <- c("IPW", "AIPW", "TMLE-GLM", "TMLE-SL")
+
+plot_data <- results_all %>%
+  mutate(estimate_pp = 100 * estimate)
+
+# Calculate empirical intervals across replications
+quantile_summary <- plot_data %>%
+  group_by(estimand, sample_size, scenario, method) %>%
+  summarise(
+    mean_estimate_pp = mean(estimate_pp, na.rm = TRUE),
+    q05 = unname(quantile(estimate_pp, 0.05, na.rm = TRUE, type = 8)),
+    q25 = unname(quantile(estimate_pp, 0.25, na.rm = TRUE, type = 8)),
+    q75 = unname(quantile(estimate_pp, 0.75, na.rm = TRUE, type = 8)),
+    q95 = unname(quantile(estimate_pp, 0.95, na.rm = TRUE, type = 8)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    sample_size_plot = factor(
+      sample_size,
+      levels = sample_size_levels,
+      labels = sample_size_labels
+    ),
+    scenario = factor(scenario, levels = scenario_levels),
+    method = factor(method, levels = method_levels)
+  )
+
+# ---------------------------------------------------------
+# 4. Define Plot Settings
+# ---------------------------------------------------------
+method_colours <- c(
+  "IPW" = "#496D8D",
+  "AIPW" = "#A87532",
+  "TMLE-GLM" = "#527C70",
+  "TMLE-SL" = "#796880"
+)
+
+method_shapes <- c(
+  "IPW" = 16,
+  "AIPW" = 17,
+  "TMLE-GLM" = 15,
+  "TMLE-SL" = 18
+)
+
+# ---------------------------------------------------------
+# 5. Plot Sample-Size Results
+# ---------------------------------------------------------
+# Plot empirical estimates across sample sizes
+plot_sample_size <- function(data, estimand_name, truth){
+  
+  plot_dat <- data %>%
+    filter(estimand == estimand_name) %>%
+    arrange(scenario, sample_size, method)
+  
+  truth_pp <- 100 * truth
+  
+  # Set a common y-axis range
+  raw_range <- range(
+    c(plot_dat$q05, plot_dat$q95, plot_dat$mean_estimate_pp, truth_pp),
+    na.rm = TRUE
+  )
+  
+  range_width <- diff(raw_range)
+  range_padding <- max(0.35, 0.06 * range_width)
+  
+  y_limits <- c(
+    floor((raw_range[1] - range_padding) * 2) / 2,
+    ceiling((raw_range[2] + range_padding) * 2) / 2
+  )
+  
+  y_breaks <- pretty(y_limits, n = 5)
+  dodge_position <- position_dodge(width = 0.72)
+  
+  ggplot(plot_dat, aes(x = sample_size_plot, colour = method, group = method)) +
+    
+    # True effect
+    geom_hline(
+      yintercept = truth_pp,
+      linetype = "longdash",
+      colour = "grey40",
+      linewidth = 0.40
+    ) +
+    
+    # 90% empirical interval
+    geom_linerange(
+      aes(ymin = q05, ymax = q95),
+      position = dodge_position,
+      linewidth = 0.7,
+      alpha = 0.7,
+      lineend = "round",
+      show.legend = FALSE
+    ) +
+    
+    # 50% empirical interval
+    geom_linerange(
+      aes(ymin = q25, ymax = q75),
+      position = dodge_position,
+      linewidth = 1.40,
+      alpha = 0.95,
+      lineend = "round",
+      show.legend = FALSE
+    ) +
+    
+    # Mean estimate
+    geom_point(
+      aes(y = mean_estimate_pp, shape = method),
+      position = dodge_position,
+      size = 2.40,
+      stroke = 0.75
+    ) +
+    
+    facet_wrap(~ scenario, ncol = 2, scales = "fixed") +
+    scale_colour_manual(
+      values = method_colours,
+      breaks = method_levels,
+      limits = method_levels,
+      drop = FALSE,
+      name = NULL
+    ) +
+    scale_shape_manual(
+      values = method_shapes,
+      breaks = method_levels,
+      limits = method_levels,
+      drop = FALSE,
+      name = NULL
+    ) +
+    scale_x_discrete(limits = sample_size_labels, drop = FALSE) +
+    scale_y_continuous(
+      breaks = y_breaks,
+      labels = label_number(accuracy = 1),
+      expand = expansion(mult = c(0.01, 0.02))
+    ) +
+    coord_cartesian(ylim = y_limits, clip = "off") +
+    labs(
+      x = "Sample size",
+      y = "Estimate"
+    ) +
+    guides(
+      colour = guide_legend(nrow = 1, byrow = TRUE, order = 1),
+      shape = guide_legend(nrow = 1, byrow = TRUE, order = 1)
+    ) +
+    theme_classic(base_size = 10.5) +
+    theme(
+      panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.28),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor = element_blank(),
+      strip.background = element_blank(),
+      strip.text = element_text(face = "bold", size = 9.8, colour = "grey20", margin = margin(b = 5)),
+      axis.line = element_line(colour = "grey40", linewidth = 0.38),
+      axis.ticks = element_line(colour = "grey40", linewidth = 0.32),
+      axis.ticks.length = unit(2.5, "pt"),
+      axis.title.x = element_text(size = 10.5, margin = margin(t = 8)),
+      axis.title.y = element_text(size = 10.5, margin = margin(r = 8)),
+      axis.text.x = element_text(size = 9.0, colour = "grey20"),
+      axis.text.y = element_text(size = 9.0, colour = "grey20"),
+      legend.position = "bottom",
+      legend.direction = "horizontal",
+      legend.box = "horizontal",
+      legend.text = element_text(size = 9.2),
+      legend.spacing.x = unit(0.25, "cm"),
+      legend.key.width = unit(1.0, "lines"),
+      legend.key.height = unit(0.8, "lines"),
+      legend.margin = margin(t = 1, r = 0, b = 0, l = 0),
+      panel.spacing = unit(1.0, "lines"),
+      plot.margin = margin(t = 6, r = 8, b = 4, l = 6)
+    )
+}
+
+# ---------------------------------------------------------
+# 6. Generate ATE and ATT Plots
+# ---------------------------------------------------------
+ate_sample_size_plot <- plot_sample_size(
+  data = quantile_summary,
+  estimand_name = "ATE",
+  truth = ATE_true
+)
+
+att_sample_size_plot <- plot_sample_size(
+  data = quantile_summary,
+  estimand_name = "ATT",
+  truth = ATT_true
+)
+
+ate_sample_size_plot
+att_sample_size_plot
+
+```
